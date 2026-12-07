@@ -88,10 +88,20 @@ pub fn run(config: &Config, env: Arc<SzEnvironmentCore>) -> (bool, anyhow::Resul
     // loop below observes.
     let fetcher_env = env.clone();
     let sleep_secs = config.redo_sleep_secs;
+    let fetch_retry_window = config.redo_fetch_retry_window;
     match std::thread::Builder::new()
         .name("sz-redo-fetcher".to_string())
-        .spawn(move || fetcher_loop(fetcher_env, redo_tx, sleep_secs, None, None, None))
-    {
+        .spawn(move || {
+            fetcher_loop(
+                fetcher_env,
+                redo_tx,
+                sleep_secs,
+                None,
+                None,
+                None,
+                fetch_retry_window,
+            )
+        }) {
         Ok(handle) => handles.push(handle),
         Err(e) => {
             RUNNING.store(false, Ordering::Relaxed);

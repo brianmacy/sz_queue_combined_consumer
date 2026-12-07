@@ -59,8 +59,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::record::RecordInfo;
 use crate::stats::{
-    ERRORS, REDO_DRAIN_CAP_EXPIRED, REDO_EMPTY_PROBES, REDO_FETCHED, REDO_IN_FLIGHT, REDOS_DROPPED,
-    REDOS_PROCESSED, RUNNING, WORKER_FATAL,
+    ERRORS, REDO_DRAIN_CAP_EXPIRED, REDO_EMPTY_PROBES, REDO_FETCH_TRANSIENT_RETRIES, REDO_FETCHED,
+    REDO_IN_FLIGHT, REDOS_DROPPED, REDOS_PROCESSED, RUNNING, WORKER_FATAL,
 };
 use crate::worker::{Action, Outcome, RedoJob};
 
@@ -196,6 +196,114 @@ fn count_probe(record: &str) -> bool {
     empty
 }
 
+/// First backoff after a transient `get_redo_record()` error.
+const FETCH_BACKOFF_START: Duration = Duration::from_millis(10);
+
+/// Cap on the doubling backoff between transient-fetch retries.
+const FETCH_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Granularity at which a retry backoff re-checks `RUNNING`.
+const FETCH_BACKOFF_SLICE: Duration = Duration::from_millis(10);
+
+/// `--redo-fetch-retry-window-secs` as a window: `0` = fail on the first error.
+pub fn fetch_retry_window(secs: u64) -> Duration {
+    Duration::from_secs(secs)
+}
+
+/// What the fetcher does with a failed `get_redo_record()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchErrorAction {
+    /// Back off and probe again (bounded by the retry window).
+    Retry,
+    /// Tear the process down.
+    Fatal,
+}
+
+/// Classifies a `get_redo_record()` error. Only `DatabaseTransient` (the
+/// store's send budget ran out under throttling or a slow endpoint) is
+/// retried: a fetch dequeues nothing, so a retry loses nothing and cannot
+/// double-process. `DatabaseConnectionLost`, `RetryTimeoutExceeded`, generic
+/// `Retryable` and everything else stay fatal, matching
+/// `record::classify_error`: a lost or unhealthy database tears the process
+/// down.
+pub fn fetch_error_action(err: &SzError) -> FetchErrorAction {
+    if err.is(ErrorCategory::DatabaseTransient) {
+        FetchErrorAction::Retry
+    } else {
+        FetchErrorAction::Fatal
+    }
+}
+
+/// Backoff before retry number `attempt` (1-based): 10 ms, doubling, capped
+/// at 1 s.
+pub fn fetch_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16);
+    FETCH_BACKOFF_START
+        .saturating_mul(1u32 << shift)
+        .min(FETCH_BACKOFF_MAX)
+}
+
+/// Result of [`fetch_redo_with_retry`].
+#[derive(Debug)]
+pub enum FetchOutcome {
+    /// A probe result (possibly empty) for the caller to count and act on.
+    Probe(String),
+    /// Shutdown was requested during a retry backoff: a normal stop.
+    Stopped,
+    /// A fatal error, or a transient one that outlived the retry window.
+    Failed(SzError),
+}
+
+/// Sleeps `dur` in [`FETCH_BACKOFF_SLICE`] steps; `false` if `running` went
+/// false first.
+fn backoff_sleep(dur: Duration, running: &impl Fn() -> bool) -> bool {
+    let mut remaining = dur;
+    while remaining > Duration::ZERO {
+        if !running() {
+            return false;
+        }
+        let nap = remaining.min(FETCH_BACKOFF_SLICE);
+        thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+    }
+    running()
+}
+
+/// Runs `fetch` (`get_redo_record()`), retrying a transient error
+/// ([`fetch_error_action`]) with [`fetch_backoff`] until `window` has passed
+/// since the first failure; `window` 0 fails on the first error. Each retry is
+/// logged at WARN and counted in [`REDO_FETCH_TRANSIENT_RETRIES`]. A transient
+/// error is NEVER returned as an (empty) probe, so it cannot reach the drain
+/// gate. `running` is checked in every backoff slice.
+pub fn fetch_redo_with_retry(
+    mut fetch: impl FnMut() -> Result<String, SzError>,
+    window: Duration,
+    running: impl Fn() -> bool,
+) -> FetchOutcome {
+    let mut first_failure: Option<Instant> = None;
+    let mut attempt: u32 = 0;
+    loop {
+        let err = match fetch() {
+            Ok(record) => return FetchOutcome::Probe(record),
+            Err(err) => err,
+        };
+        let started = *first_failure.get_or_insert_with(Instant::now);
+        let remaining = window.saturating_sub(started.elapsed());
+        if fetch_error_action(&err) == FetchErrorAction::Fatal || remaining.is_zero() {
+            return FetchOutcome::Failed(err);
+        }
+        attempt = attempt.saturating_add(1);
+        REDO_FETCH_TRANSIENT_RETRIES.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            "transient error retrieving redo record (retry {attempt}, window {}s): {err}",
+            window.as_secs()
+        );
+        if !backoff_sleep(fetch_backoff(attempt).min(remaining), &running) {
+            return FetchOutcome::Stopped;
+        }
+    }
+}
+
 /// Marks the process fatal from the fetcher and (mixed mode) hands the async
 /// side its durable fatal signal plus a wakeup.
 fn fetcher_fatal(
@@ -232,6 +340,10 @@ fn fetcher_fatal(
 ///
 /// `drain_exit` is `Some` only in file mode: it adds the drain-exit rule (see
 /// module docs). `None` keeps the queue-mode behaviour (never exit on idle).
+///
+/// A transient `get_redo_record()` error is retried for up to
+/// `fetch_retry_window` ([`fetch_redo_with_retry`]); a persistent or
+/// non-transient one is fatal.
 pub fn fetcher_loop(
     env: Arc<SzEnvironmentCore>,
     tx: SyncSender<RedoJob>,
@@ -239,6 +351,7 @@ pub fn fetcher_loop(
     result_tx: Option<mpsc::Sender<Outcome>>,
     shutdown_notify: Option<Arc<Notify>>,
     drain_exit: Option<DrainExit>,
+    fetch_retry_window: Duration,
 ) {
     let engine = match env.get_engine() {
         Ok(engine) => engine,
@@ -274,9 +387,14 @@ pub fn fetcher_loop(
                     >= sent;
                 // The final probe (only when it can prove a drain).
                 let probe = if input_done && quiescent {
-                    match engine.get_redo_record() {
-                        Ok(record) => Some(record),
-                        Err(e) => {
+                    match fetch_redo_with_retry(
+                        || engine.get_redo_record(),
+                        fetch_retry_window,
+                        || RUNNING.load(Ordering::Relaxed),
+                    ) {
+                        FetchOutcome::Probe(record) => Some(record),
+                        FetchOutcome::Stopped => break,
+                        FetchOutcome::Failed(e) => {
                             error!("Error retrieving redo record: {e}");
                             fetcher_fatal(
                                 result_tx.as_ref(),
@@ -318,10 +436,16 @@ pub fn fetcher_loop(
         // no redo from this process can land after the probe.
         let quiescent =
             REDOS_PROCESSED.load(Ordering::Relaxed) + REDOS_DROPPED.load(Ordering::Relaxed) >= sent;
-        let record = match engine.get_redo_record() {
-            Ok(record) => record,
-            Err(e) => {
-                // Fatal engine/DB failure: tear the process down loudly.
+        let record = match fetch_redo_with_retry(
+            || engine.get_redo_record(),
+            fetch_retry_window,
+            || RUNNING.load(Ordering::Relaxed),
+        ) {
+            FetchOutcome::Probe(record) => record,
+            FetchOutcome::Stopped => break,
+            FetchOutcome::Failed(e) => {
+                // Fatal engine/DB failure (or a transient one that outlived
+                // the retry window): tear the process down loudly.
                 error!("Error retrieving redo record: {e}");
                 fetcher_fatal(
                     result_tx.as_ref(),
@@ -549,5 +673,143 @@ mod tests {
         assert!(!g.observe(true, true, false));
         assert!(!g.observe(true, true, true));
         assert!(g.observe(true, true, true));
+    }
+
+    fn transient() -> SzError {
+        SzError::database_transient("claim read unanswered (SENZ1008)")
+    }
+
+    #[test]
+    fn only_a_database_transient_fetch_error_is_retried() {
+        assert_eq!(fetch_error_action(&transient()), FetchErrorAction::Retry);
+        for e in [
+            SzError::database_connection_lost("conn lost"),
+            SzError::retry_timeout_exceeded("SENZ0010"),
+            SzError::retryable("generic retryable"),
+            SzError::unrecoverable("unrecoverable"),
+            SzError::configuration("bad config"),
+        ] {
+            assert_eq!(fetch_error_action(&e), FetchErrorAction::Fatal, "{e}");
+        }
+    }
+
+    #[test]
+    fn fetch_backoff_doubles_from_10ms_and_caps_at_1s() {
+        let ms: Vec<u128> = (1..=9).map(|a| fetch_backoff(a).as_millis()).collect();
+        assert_eq!(ms, [10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        assert_eq!(fetch_backoff(0).as_millis(), 10, "attempt 0 clamps to 1");
+        assert_eq!(fetch_backoff(u32::MAX).as_millis(), 1000, "no overflow");
+    }
+
+    #[test]
+    fn a_transient_fetch_error_is_retried_then_succeeds_without_an_empty_probe() {
+        let _guard = PROBE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (fetched, empty) = probe_counters();
+        let retries = REDO_FETCH_TRANSIENT_RETRIES.load(Ordering::Relaxed);
+        let mut calls = 0;
+        let out = fetch_redo_with_retry(
+            || {
+                calls += 1;
+                if calls <= 3 {
+                    Err(transient())
+                } else {
+                    Ok(String::new())
+                }
+            },
+            Duration::from_secs(30),
+            || true,
+        );
+        assert!(
+            matches!(&out, FetchOutcome::Probe(r) if r.is_empty()),
+            "{out:?}"
+        );
+        assert_eq!(calls, 4);
+        assert_eq!(
+            REDO_FETCH_TRANSIENT_RETRIES.load(Ordering::Relaxed),
+            retries + 3
+        );
+        // The helper never counts a probe and never reports a transient error
+        // as an empty one: the drain gate only sees the final real probe.
+        assert_eq!(probe_counters(), (fetched, empty));
+    }
+
+    #[test]
+    fn a_transient_fetch_error_outliving_the_window_is_returned() {
+        let _guard = PROBE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let start = Instant::now();
+        let mut calls = 0;
+        let out = fetch_redo_with_retry(
+            || {
+                calls += 1;
+                Err(transient())
+            },
+            Duration::from_millis(100),
+            || true,
+        );
+        assert!(
+            matches!(&out, FetchOutcome::Failed(e) if e.is(ErrorCategory::DatabaseTransient)),
+            "{out:?}"
+        );
+        assert!(calls > 1, "retried inside the window");
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(100), "{took:?}");
+        assert!(took < Duration::from_secs(5), "bounded: {took:?}");
+    }
+
+    #[test]
+    fn a_zero_window_or_a_fatal_error_fails_on_the_first_attempt() {
+        let _guard = PROBE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let retries = REDO_FETCH_TRANSIENT_RETRIES.load(Ordering::Relaxed);
+        let mut calls = 0;
+        let out = fetch_redo_with_retry(
+            || {
+                calls += 1;
+                Err(transient())
+            },
+            fetch_retry_window(0),
+            || true,
+        );
+        assert!(matches!(out, FetchOutcome::Failed(_)));
+        assert_eq!(calls, 1, "0 = the old behaviour");
+        let out = fetch_redo_with_retry(
+            || {
+                calls += 1;
+                Err(SzError::database_connection_lost("gone"))
+            },
+            Duration::from_secs(600),
+            || true,
+        );
+        assert!(matches!(out, FetchOutcome::Failed(_)));
+        assert_eq!(calls, 2, "fatal is never retried");
+        assert_eq!(
+            REDO_FETCH_TRANSIENT_RETRIES.load(Ordering::Relaxed),
+            retries
+        );
+    }
+
+    #[test]
+    fn shutdown_during_a_backoff_is_a_normal_stop() {
+        let _guard = PROBE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let running = AtomicBool::new(true);
+        let start = Instant::now();
+        let mut calls = 0;
+        let out = fetch_redo_with_retry(
+            || {
+                calls += 1;
+                running.store(false, Ordering::Relaxed);
+                Err(transient())
+            },
+            Duration::from_secs(600),
+            || running.load(Ordering::Relaxed),
+        );
+        assert!(matches!(out, FetchOutcome::Stopped), "{out:?}");
+        assert_eq!(calls, 1);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn fetch_retry_window_zero_means_no_retry() {
+        assert_eq!(fetch_retry_window(0), Duration::ZERO);
+        assert_eq!(fetch_retry_window(600), Duration::from_secs(600));
     }
 }

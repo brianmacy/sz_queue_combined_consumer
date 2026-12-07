@@ -41,6 +41,12 @@ pub const DEFAULT_REDO_STATS_INTERVAL: u64 = 1000;
 /// job/task timeout.
 pub const DEFAULT_REDO_DRAIN_MAX_SECS: u64 = 0;
 
+/// Default total wall time (seconds) the redo fetcher keeps retrying a
+/// transient `get_redo_record()` error (`--redo-fetch-retry-window-secs`)
+/// before treating it as fatal. Several times the engine's 90 s budgets.
+/// `0` = fail on the first error.
+pub const DEFAULT_REDO_FETCH_RETRY_WINDOW_SECS: u64 = 600;
+
 /// Default cadence (seconds) at which the main loop flushes (seals) the INFO
 /// sink's current output (`--info-sink-flush-secs`).
 pub const DEFAULT_INFO_SINK_FLUSH_SECS: u64 = 30;
@@ -116,6 +122,17 @@ pub struct CommonArgs {
         default_value_t = DEFAULT_REDO_DRAIN_MAX_SECS
     )]
     pub redo_drain_max_secs: u64,
+
+    /// Total seconds the redo fetcher keeps retrying a transient
+    /// `get_redo_record()` error (`DatabaseTransient`, e.g. a throttled store)
+    /// with a 10 ms..1 s backoff before treating it as fatal. 0 = fail on the
+    /// first error. Other errors (connection lost, ...) are always fatal.
+    #[arg(
+        long = "redo-fetch-retry-window-secs",
+        env = "SENZING_REDO_FETCH_RETRY_WINDOW_SECS",
+        default_value_t = DEFAULT_REDO_FETCH_RETRY_WINDOW_SECS
+    )]
+    pub redo_fetch_retry_window_secs: u64,
 
     /// Shared library implementing the INFO sink ABI (sz-info-sink). When set,
     /// add_record and process_redo_record run WITH_INFO and every INFO
@@ -227,6 +244,9 @@ pub struct Config {
     pub transform: crate::transform::TransformHandle,
     /// File mode: redo drain cap after end of input; `None` = no cap.
     pub redo_drain_max: Option<std::time::Duration>,
+    /// Redo fetcher: total time a transient fetch error is retried (zero =
+    /// fail on the first error).
+    pub redo_fetch_retry_window: std::time::Duration,
     /// Optional INFO sink (created at resolve time, fail-fast).
     pub info_sink: crate::info_sink::InfoSinkHandle,
     /// Main-loop INFO sink flush cadence.
@@ -318,6 +338,9 @@ impl Config {
             debug_trace: common.debug_trace,
             transform,
             redo_drain_max: crate::redo::drain_cap(common.redo_drain_max_secs),
+            redo_fetch_retry_window: crate::redo::fetch_retry_window(
+                common.redo_fetch_retry_window_secs,
+            ),
             info_sink,
             info_sink_flush: std::time::Duration::from_secs(common.info_sink_flush_secs),
         })
@@ -452,6 +475,32 @@ mod tests {
     }
 
     #[test]
+    fn redo_fetch_retry_window_defaults_to_600s_and_zero_means_no_retry() {
+        let c = Config::from_common(&common(&[]), "{}".into()).unwrap();
+        assert_eq!(
+            c.redo_fetch_retry_window,
+            std::time::Duration::from_secs(600)
+        );
+        assert_eq!(DEFAULT_REDO_FETCH_RETRY_WINDOW_SECS, 600);
+        let c = Config::from_common(
+            &common(&["--redo-fetch-retry-window-secs", "0"]),
+            "{}".into(),
+        )
+        .unwrap();
+        assert_eq!(c.redo_fetch_retry_window, std::time::Duration::ZERO);
+        let c = Config::from_common(
+            &common(&["--redo-fetch-retry-window-secs", "30"]),
+            "{}".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            c.redo_fetch_retry_window,
+            std::time::Duration::from_secs(30)
+        );
+        assert!(Cli::try_parse_from(["bin", "--redo-fetch-retry-window-secs", "-1"]).is_err());
+    }
+
+    #[test]
     fn info_sink_defaults_off_and_with_info_follows_print_flag() {
         let c = Config::from_common(&common(&[]), "{}".into()).unwrap();
         assert!(!c.info_sink.is_enabled());
@@ -481,6 +530,10 @@ mod tests {
         assert_eq!(
             env_of("redo-drain-max-secs").as_deref(),
             Some("SENZING_REDO_DRAIN_MAX_SECS")
+        );
+        assert_eq!(
+            env_of("redo-fetch-retry-window-secs").as_deref(),
+            Some("SENZING_REDO_FETCH_RETRY_WINDOW_SECS")
         );
         assert_eq!(env_of("info-sink").as_deref(), Some("SENZING_INFO_SINK"));
         assert_eq!(

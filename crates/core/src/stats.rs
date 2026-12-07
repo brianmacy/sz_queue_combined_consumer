@@ -247,6 +247,10 @@ pub static REDO_FETCHED: AtomicU64 = AtomicU64::new(0);
 /// `get_redo_record()` probes that came back empty.
 pub static REDO_EMPTY_PROBES: AtomicU64 = AtomicU64::new(0);
 
+/// Transient `get_redo_record()` errors (`DatabaseTransient`) the fetcher
+/// retried instead of exiting. Never counted as an empty probe.
+pub static REDO_FETCH_TRANSIENT_RETRIES: AtomicU64 = AtomicU64::new(0);
+
 /// Cumulative wall-clock nanoseconds workers spent inside load / redo engine
 /// calls. Their ratio is the measured `redo_share_effective`, so the redo
 /// capacity floor is verifiable from logs rather than assumed (design §7).

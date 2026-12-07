@@ -374,14 +374,24 @@ pub fn run(config: &Config, env: Arc<SzEnvironmentCore>) -> (bool, Result<()>) {
         let (redo_tx, redo_rx) = std::sync::mpsc::sync_channel::<RedoJob>(redo_pref + 2);
         let fetcher_env = env.clone();
         let sleep_secs = config.redo_sleep_secs;
+        let fetch_retry_window = config.redo_fetch_retry_window;
         let drain = drain.clone();
         // No result_tx/notify: the main thread polls RUNNING/WORKER_FATAL (the
         // pure-redoer arrangement), so the result channel closes with the
         // workers alone.
         match std::thread::Builder::new()
             .name("sz-redo-fetcher".to_string())
-            .spawn(move || fetcher_loop(fetcher_env, redo_tx, sleep_secs, None, None, Some(drain)))
-        {
+            .spawn(move || {
+                fetcher_loop(
+                    fetcher_env,
+                    redo_tx,
+                    sleep_secs,
+                    None,
+                    None,
+                    Some(drain),
+                    fetch_retry_window,
+                )
+            }) {
             Ok(h) => handles.push(h),
             Err(e) => {
                 RUNNING.store(false, Ordering::Relaxed);
