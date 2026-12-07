@@ -4,6 +4,16 @@ Sections headed `0.5.0 — …` ship in tag `v0.5.0` (2026-10-16); sections head
 
 ## Unreleased
 
+* **Redo fetcher retries a transient `get_redo_record()` error instead of exiting.**
+  New `--redo-fetch-retry-window-secs` / `SENZING_REDO_FETCH_RETRY_WINDOW_SECS`
+  (default 600 s, `0` = fail on the first error). Only
+  `ErrorCategory::DatabaseTransient` (e.g. the dynamo port's SENZ1008 claim-read
+  budget) is retried, with a 10 ms doubling backoff capped at 1 s, in the main
+  loop and the drain-cap final probe; shutdown during a backoff is a normal stop,
+  and a retry is counted in `stats::REDO_FETCH_TRANSIENT_RETRIES`. A transient
+  error is never an empty probe, so it cannot end a drain. After the window, and
+  for every other error (connection lost, `RetryTimeoutExceeded`, ...), the
+  process still exits fatally.
 * **ActiveMQ: retry an unreachable broker at startup.** New `--reconnect-timeout`
   / `SENZING_ACTIVEMQ_RECONNECT_TIMEOUT` (default 300 s, `0` = forever): the
   startup connect retries transient errors every 5 s (30 s per attempt) instead

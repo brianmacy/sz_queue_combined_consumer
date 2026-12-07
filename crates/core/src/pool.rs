@@ -111,6 +111,7 @@ pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnvironmentCore>) -> Resul
         let redo_rx = Arc::new(Mutex::new(redo_rx));
         let fetcher_env = env.clone();
         let sleep_secs = config.redo_sleep_secs;
+        let fetch_retry_window = config.redo_fetch_retry_window;
         let fetcher_result_tx = result_tx.clone();
         let fetcher_notify = shutdown_notify.clone();
         let handle = std::thread::Builder::new()
@@ -123,6 +124,7 @@ pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnvironmentCore>) -> Resul
                     Some(fetcher_result_tx),
                     Some(fetcher_notify),
                     None, // queue mode never self-terminates on an empty redo queue
+                    fetch_retry_window,
                 )
             })
             .context("failed to spawn redo fetcher thread")?;
