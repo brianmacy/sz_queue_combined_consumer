@@ -66,9 +66,13 @@ the redo tail. Here the same capacity flows to whichever work exists:
 
 ## Concurrency model
 
-* **One `Sz_init` per process**; every thread derives its own engine handle
-  (`env.get_engine()` is a zero-sized shim over the shared native engine, and
-  DB connections are owned per-OS-thread inside libSz). Default **12 worker
+* **One Senzing v5 environment and one session per process**: the runtime
+  groups of `SENZING_ENGINE_CONFIGURATION_JSON` initialize the environment, the
+  session groups (`SQL`, `HYBRID`, `DATA_ENCRYPTION`, `ER`, `LDR`, `STORE`, plus
+  cluster groups; `crates/core/data/settings_tiers.json`) open the repository.
+  Every thread derives its own engine handle from that shared session
+  (`get_engine()` only wraps the session handle). Live config reload calls the
+  session's `reinitialize`. Default **12 worker
   threads**; scale by processes, never threads (unixODBC driver-manager convoy
   above that — see the dbperf-faq).
 * **AMQP layer** (redo% < 100): tokio + lapin, one connection/channel, single
@@ -97,7 +101,7 @@ verbatim-compatible with the sibling drivers.
 
 | Env (CLI) | Default | Meaning |
 |---|---|---|
-| `SENZING_ENGINE_CONFIGURATION_JSON` | required | engine init JSON (validated as JSON at startup) |
+| `SENZING_ENGINE_CONFIGURATION_JSON` | required | engine settings JSON (validated as JSON at startup; split into the v5 runtime and session tiers) |
 | `SENZING_REDO_PERCENT` (`--redo-percent`) | **20** | ∈ [0,100]; see table above. Size UP until SYS_EVAL_QUEUE stays flat during load. |
 | `SENZING_THREADS_PER_PROCESS` (`--threads-per-process`) | **12** | worker pool size (0 → CPU count, compat foot-gun) |
 | `SENZING_AMQP_URL` (`-u`/`--url`) | required iff redo% < 100 | RabbitMQ URL |
@@ -129,7 +133,7 @@ verbatim-compatible with the sibling drivers.
 | `LONG_RECORD` (`--long-record`) | 300 | long-record threshold, seconds; stats cadence = LONG_RECORD/2 |
 | `SENZING_LOG_LEVEL` | info | log level (`RUST_LOG` overrides) |
 | `-i`/`--info` | off | print WithInfo payloads to stdout (passes WITH_INFO). Independent of `--info-sink`; both may be set. |
-| `-t`/`--debugTrace` | off | engine debug trace |
+| `-t`/`--debugTrace` | off | engine debug trace (native default log level TRACE, else ERROR, via SzLogging) |
 
 Validation is loud (exit 1) and completes before the Senzing engine is
 initialized, in all three binaries: redo% ∉ [0,100]; redo% < 100 without URL/queue

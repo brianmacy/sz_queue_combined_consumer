@@ -33,13 +33,28 @@
 //! cargo test --test integration_test -- --nocapture --test-threads=1
 //! ```
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sz_combined_consumer_core::config::redo_preferring_count;
 use sz_combined_consumer_core::record::{ErrorClass, ParseError, classify_error, parse_record};
+use sz_combined_consumer_core::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 
 const INSTANCE: &str = "sz_rabbit_combined_consumer_it";
+
+/// The process's one Senzing session, shared by every test in this binary: v5
+/// refuses a second open session under the same name (SENZ9823), and opening one
+/// costs datastore connections and a config load.
+fn senzing(engine_config: &str) -> Arc<SzEnv> {
+    static ENV: OnceLock<Arc<SzEnv>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        Arc::new(
+            SzEnv::open(INSTANCE, engine_config, false)
+                .expect("failed to initialize Senzing environment"),
+        )
+    })
+    .clone()
+}
 
 /// True when CI demands real infrastructure (`IT_REQUIRE_INFRA=1`): a test that
 /// cannot run then FAILS instead of printing SKIP and passing.
@@ -120,8 +135,7 @@ fn real_engine_load_path_add_record() {
         return;
     };
 
-    let env: Arc<SzEnvironmentCore> = SzEnvironmentCore::get_instance(INSTANCE, &config, false)
-        .expect("failed to initialize Senzing environment");
+    let env = senzing(&config);
     let engine = env.get_engine().expect("failed to get engine handle");
 
     let body = r#"{"DATA_SOURCE":"TEST","RECORD_ID":"IT_REC_1","NAME_FULL":"Integration Tester","EMAIL_ADDRESS":"it@example.com"}"#;
@@ -159,8 +173,7 @@ fn real_engine_redo_path() {
         return;
     };
 
-    let env: Arc<SzEnvironmentCore> = SzEnvironmentCore::get_instance(INSTANCE, &config, false)
-        .expect("failed to initialize Senzing environment");
+    let env = senzing(&config);
     let engine = env.get_engine().expect("failed to get engine handle");
 
     // Add a couple of related records to make redo work likely (mirrors how the
@@ -217,8 +230,7 @@ fn real_engine_bad_record_is_dead_lettered() {
         return;
     };
 
-    let env: Arc<SzEnvironmentCore> = SzEnvironmentCore::get_instance(INSTANCE, &config, false)
-        .expect("failed to initialize Senzing environment");
+    let env = senzing(&config);
     let engine = env.get_engine().expect("failed to get engine handle");
 
     // A WELL-FORMED record (valid DATA_SOURCE + RECORD_ID) whose content the
@@ -568,8 +580,7 @@ fn e2e_pure_redoer_100pct() {
 
     // Seed: records whose shared email goes generic, so the engine queues
     // redo for the entity that resolved on it (see redo.yaml).
-    let env: Arc<SzEnvironmentCore> = SzEnvironmentCore::get_instance(INSTANCE, &engine_cfg, false)
-        .expect("failed to initialize Senzing environment");
+    let env = senzing(&engine_cfg);
     let engine = env.get_engine().expect("failed to get engine handle");
     let seed: RedoSeedFixture = load_fixture("redo.yaml");
     let tag = run_tag("E2E_REDO_SEED");
@@ -865,8 +876,7 @@ fn e2e_file_loader_record_transform() {
 
     // The transformed body (not just the re-parsed key) reached the engine.
     // (No env.destroy(): see real_engine_load_path_add_record.)
-    let env: Arc<SzEnvironmentCore> = SzEnvironmentCore::get_instance(INSTANCE, &config, false)
-        .expect("failed to initialize Senzing environment");
+    let env = senzing(&config);
     let engine = env.get_engine().expect("failed to get engine handle");
     let rec = engine
         .get_record("TEST", "E2E_RT_0", None)
@@ -1073,9 +1083,7 @@ fn e2e_truthset_resolution_and_redo_drain() {
     );
 
     // Engine handle for reading the redo backlog (the driver's own signal).
-    let env: Arc<SzEnvironmentCore> =
-        SzEnvironmentCore::get_instance(INSTANCE, &_engine_cfg, false)
-            .expect("failed to initialize Senzing environment");
+    let env = senzing(&_engine_cfg);
     let engine = env.get_engine().expect("failed to get engine handle");
 
     rt().block_on(publish_records(&url, TRUTHSET_QUEUE, &records))
@@ -1278,8 +1286,7 @@ fn e2e_file_mode_shares_redo_and_exits_when_drained() {
 
     // Read the backlog the run left behind BEFORE cleaning up (cleanup itself
     // enqueues redo).
-    let env: Arc<SzEnvironmentCore> = SzEnvironmentCore::get_instance(INSTANCE, &engine_cfg, false)
-        .expect("failed to initialize Senzing environment");
+    let env = senzing(&engine_cfg);
     let engine = env.get_engine().expect("failed to get engine handle");
     let backlog = engine.count_redo_records();
 

@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 use tracing::{info, warn};
 
@@ -29,7 +30,7 @@ use crate::worker::{
 /// Returns `(workers_clean, result)`: `workers_clean` is `true` iff every
 /// engine thread finished within the shutdown grace window; when `false`,
 /// `main` must SKIP the native environment destroy (redoer FIX-3).
-pub fn run(config: &Config, env: Arc<SzEnvironmentCore>) -> (bool, anyhow::Result<()>) {
+pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, anyhow::Result<()>) {
     let n_workers = config.threads;
     info!(
         "Pure redoer (redo% = 100): {n_workers} workers, no AMQP connection, \

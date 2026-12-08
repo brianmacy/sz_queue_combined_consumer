@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use sz_activemq_amqp::{BrokerParams, parse_broker_url, validate_queue};
-use sz_rust_sdk::prelude::*;
+use sz_combined_consumer_core::senzing::SzEnv;
 
 use sz_combined_consumer_core::config::{
     CommonArgs, Config, DEFAULT_MQ_RECHECK_SECS, engine_config_from_env, resolve_prefetch,
@@ -167,7 +167,7 @@ fn build(args: &Args, engine_config: String) -> Result<(Config, Option<ActiveMqP
 fn run_activemq(
     config: Config,
     params: ActiveMqParams,
-    env: Arc<SzEnvironmentCore>,
+    env: Arc<SzEnv>,
     connect_timeout: Option<std::time::Duration>,
 ) -> ! {
     queue_run::run_queue_mode(

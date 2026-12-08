@@ -36,6 +36,7 @@ pub mod queue_run;
 pub mod record;
 pub mod redo;
 pub mod runtime;
+pub mod senzing;
 pub mod stats;
 pub mod transform;
 pub mod worker;

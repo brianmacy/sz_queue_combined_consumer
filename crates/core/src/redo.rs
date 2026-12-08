@@ -53,6 +53,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info, warn};
@@ -233,7 +234,7 @@ fn fetcher_fatal(
 /// `drain_exit` is `Some` only in file mode: it adds the drain-exit rule (see
 /// module docs). `None` keeps the queue-mode behaviour (never exit on idle).
 pub fn fetcher_loop(
-    env: Arc<SzEnvironmentCore>,
+    env: Arc<SzEnv>,
     tx: SyncSender<RedoJob>,
     redo_sleep_secs: u64,
     result_tx: Option<mpsc::Sender<Outcome>>,

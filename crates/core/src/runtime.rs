@@ -17,12 +17,14 @@ use sz_rust_sdk::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::config::Config;
+use crate::senzing::SzEnv;
 use crate::stats::{self, REDO_DRAIN_CAP_EXPIRED, RUNNING};
 use crate::{file_loader, pure_redoer};
 
 /// Upper bound on the native environment teardown at shutdown.
 ///
-/// `SzEnvironmentCore::destroy()` calls `Sz_destroy()`, an
+/// `SzEnvironmentCore::destroy()` closes the open sessions and calls
+/// `SzEnvironment_destroy()`, an
 /// uninterruptible native FFI call with no timeout that can BLOCK indefinitely on
 /// the SIGTERM shutdown path once the worker threads that made engine calls have
 /// exited. We run it on a dedicated thread and wait only up to this bound; past
@@ -90,16 +92,14 @@ fn map_log_level(level: &str) -> &'static str {
     }
 }
 
-/// Initializes the Senzing environment singleton (exactly one `Sz_init` per
-/// process; every thread derives its own engine handle). On failure prints a loud
-/// message and returns the process exit code the caller should return.
-pub fn init_environment(
-    instance_name: &str,
-    config: &Config,
-) -> Result<Arc<SzEnvironmentCore>, ExitCode> {
-    match SzEnvironmentCore::get_instance(instance_name, &config.engine_config, config.debug_trace)
-    {
-        Ok(e) => Ok(e),
+/// Initializes the Senzing environment singleton (exactly one
+/// `SzEnvironment_init` per process) and opens the process's one session on the
+/// repository; every thread derives its own engine handle from that session
+/// ([`SzEnv`]). On failure prints a loud message and returns the process exit
+/// code the caller should return.
+pub fn init_environment(instance_name: &str, config: &Config) -> Result<Arc<SzEnv>, ExitCode> {
+    match SzEnv::open(instance_name, &config.engine_config, config.debug_trace) {
+        Ok(e) => Ok(Arc::new(e)),
         Err(e) => {
             eprintln!("Failed to initialize Senzing environment: {e}");
             Err(ExitCode::from(255))
@@ -145,16 +145,13 @@ pub fn teardown_and_exit(code: u8) -> ! {
     let spawned = std::thread::Builder::new()
         .name("sz-teardown".to_string())
         .spawn(move || {
-            // Ownership-based teardown (replaces the removed
-            // `destroy_global_instance()`): reacquire the process singleton and
-            // consume it. `destroy()` first removes the global reference, then
-            // `Arc::try_unwrap`s — native `Sz_destroy()` only runs when this is
-            // the SOLE remaining reference. We are only ever called AFTER all
-            // worker/fetcher threads (and their `Arc<SzEnvironmentCore>` clones)
-            // have joined, so this clone plus the singleton are the only two refs
-            // and try_unwrap succeeds. If a clone somehow survived, destroy()
-            // returns an error (logged) and safely skips the native call rather
-            // than risking a use-after-free.
+            // Reacquire the process singleton and destroy it. In v5
+            // `destroy(&self)` closes every open session (the process's one
+            // `SzEnv` session included, whoever still holds its `Arc`) and then
+            // runs the native environment destroy, regardless of the `Arc`
+            // count. We are only ever called AFTER all worker/fetcher threads
+            // have joined, so no engine call is in flight on the session; a
+            // still-wedged worker takes `leak_and_exit` instead.
             match SzEnvironmentCore::get_existing_instance() {
                 Ok(env) => {
                     if let Err(e) = env.destroy() {
@@ -321,7 +318,7 @@ fn finish(workers_clean: bool, result: anyhow::Result<()>) -> ! {
 }
 
 /// redo% = 100: pure `std::thread` redoer (no AMQP/SQS, no tokio). Never returns.
-pub fn run_pure_redoer(config: &Config, env: Arc<SzEnvironmentCore>) -> ! {
+pub fn run_pure_redoer(config: &Config, env: Arc<SzEnv>) -> ! {
     install_shutdown_handler();
     let (workers_clean, result) = pure_redoer::run(config, env);
     finish(workers_clean, result)
@@ -329,7 +326,7 @@ pub fn run_pure_redoer(config: &Config, env: Arc<SzEnvironmentCore>) -> ! {
 
 /// File-input mode: pure `std::thread` loader reading JSONL from a single file
 /// (no AMQP/SQS, no tokio). Never returns.
-pub fn run_file_loader(config: &Config, env: Arc<SzEnvironmentCore>) -> ! {
+pub fn run_file_loader(config: &Config, env: Arc<SzEnv>) -> ! {
     install_shutdown_handler();
     let (workers_clean, result) = file_loader::run(config, env);
     finish(workers_clean, result)

@@ -19,6 +19,7 @@ use lapin::options::{
 };
 use lapin::types::FieldTable;
 use lapin::{Channel, Connection, ConnectionProperties, Consumer};
+use sz_combined_consumer_core::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 
 use sz_combined_consumer_core::config::Config;
@@ -33,7 +34,7 @@ const RABBIT_POLICY: Policy = Policy {
 
 /// Runs the combined driver until SIGINT/SIGTERM/SIGHUP or a fatal engine
 /// error.
-pub async fn run(config: Config, env: Arc<SzEnvironmentCore>) -> Result<RunOutcome> {
+pub async fn run(config: Config, env: Arc<SzEnv>) -> Result<RunOutcome> {
     let threads = config.threads;
     let redo_pref = config.redo_pref_workers();
     let load_pref = threads - redo_pref;
@@ -46,7 +47,11 @@ pub async fn run(config: Config, env: Arc<SzEnvironmentCore>) -> Result<RunOutco
     // DIAGNOSTIC: license as seen right after engine init (before any config
     // reload / reinitialize). Compare against "LICENSE AFTER REINIT" to prove
     // whether reinitialize() drops the init-JSON license -> demo recordLimit.
-    match env.get_product().and_then(|p| p.get_license()) {
+    match env
+        .environment()
+        .get_product()
+        .and_then(|p| p.get_license())
+    {
         Ok(lic) => tracing::info!("LICENSE AFTER INIT: {lic}"),
         Err(e) => tracing::warn!("get_license after init failed: {e}"),
     }

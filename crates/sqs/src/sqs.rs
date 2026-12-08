@@ -60,7 +60,7 @@ use aws_sdk_sqs::types::{
     DeleteMessageBatchRequestEntry, Message, MessageAttributeValue, MessageSystemAttributeName,
     QueueAttributeName,
 };
-use sz_rust_sdk::prelude::*;
+use sz_combined_consumer_core::senzing::SzEnv;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -234,11 +234,7 @@ async fn dead_letter_or_refuse(client: &Client, params: &SqsParams) -> Result<Op
 
 /// Runs the SQS driver until SIGINT/SIGTERM/SIGHUP, a fatal engine error or
 /// [`RECEIVE_ERROR_MAX`] consecutive receive failures.
-pub async fn run(
-    config: &Config,
-    params: &SqsParams,
-    env: Arc<SzEnvironmentCore>,
-) -> Result<RunOutcome> {
+pub async fn run(config: &Config, params: &SqsParams, env: Arc<SzEnv>) -> Result<RunOutcome> {
     let threads = config.threads;
     let redo_pref = config.redo_pref_workers();
     info!(

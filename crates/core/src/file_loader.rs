@@ -74,6 +74,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::senzing::SzEnv;
 use anyhow::{Context, Result};
 use sz_rust_sdk::prelude::*;
 use tokio::sync::mpsc;
@@ -302,7 +303,7 @@ fn watermark(resume: &Arc<Mutex<ResumeTracker>>) -> u64 {
 /// `workers_clean` is `true` iff every worker thread finished within the
 /// shutdown grace (safe to destroy the environment); `false` means a worker is
 /// still in an uninterruptible engine call (leak-on-exit).
-pub fn run(config: &Config, env: Arc<SzEnvironmentCore>) -> (bool, Result<()>) {
+pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, Result<()>) {
     let path = config
         .input_file
         .clone()
@@ -652,7 +653,7 @@ pub fn run(config: &Config, env: Arc<SzEnvironmentCore>) -> (bool, Result<()>) {
 /// skipped when the run is not clean — a worker still inside the engine (the
 /// database may be the reason it is stuck) or a stuck INFO sink close — since
 /// that run takes the leak-on-exit path and must not start new engine work.
-fn log_remaining_redo(env: &Arc<SzEnvironmentCore>, workers_clean: bool, cap: Option<Duration>) {
+fn log_remaining_redo(env: &Arc<SzEnv>, workers_clean: bool, cap: Option<Duration>) {
     let cap = cap.map_or(0, |d| d.as_secs());
     let remaining = if workers_clean {
         env.get_engine()

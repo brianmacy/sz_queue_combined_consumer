@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use crate::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 
 /// Throughput reporting interval, in processed load records (consumer parity:
@@ -73,7 +74,7 @@ pub struct StatsPayload {
 /// sys.dm_db_partition_stats / pg_class.reltuples) so a backlog field can be
 /// reported at ~zero DB cost.
 pub fn stats_loop(
-    env: Arc<SzEnvironmentCore>,
+    env: Arc<SzEnv>,
     req_rx: std::sync::mpsc::Receiver<()>,
     resp_tx: tokio::sync::mpsc::Sender<StatsPayload>,
 ) {
@@ -111,7 +112,7 @@ pub struct StatsThread {
 }
 
 /// Spawns `sz-stats` running [`stats_loop`] (blocking `get_stats` only).
-pub fn spawn_stats_thread(env: &Arc<SzEnvironmentCore>) -> anyhow::Result<StatsThread> {
+pub fn spawn_stats_thread(env: &Arc<SzEnv>) -> anyhow::Result<StatsThread> {
     use anyhow::Context;
     let stats_env = env.clone();
     let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
