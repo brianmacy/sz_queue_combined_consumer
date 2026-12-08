@@ -22,7 +22,7 @@
 //! * `--prefetch` is the TOTAL in-flight cap (`prefetch.yaml`).
 
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use fe2o3_amqp::connection::ConnectionHandle;
@@ -32,11 +32,26 @@ use fe2o3_amqp::types::messaging::{Body, Message, Modified, Source, Target};
 use fe2o3_amqp::types::primitives::{Binary, LazyValue, Symbol, Value};
 use fe2o3_amqp::{Connection, Receiver, Sender, Session};
 use serde_json::json;
+use sz_combined_consumer_core::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 const INSTANCE: &str = "sz_activemq_combined_consumer_it";
+
+/// The process's one Senzing session, shared by every test in this binary: v5
+/// refuses a second open session under the same name (SENZ9823), and opening one
+/// costs datastore connections and a config load.
+fn senzing(engine_config: &str) -> Arc<SzEnv> {
+    static ENV: OnceLock<Arc<SzEnv>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        Arc::new(
+            SzEnv::open(INSTANCE, engine_config, false)
+                .expect("failed to initialize Senzing environment"),
+        )
+    })
+    .clone()
+}
 /// Annotation Artemis puts on a dead-lettered message: its source queue.
 const ORIG_QUEUE_ANNOTATION: &str = "x-opt-ORIG-QUEUE";
 /// The same, as a core filter on the dead-letter queue (Jolokia).
@@ -633,9 +648,7 @@ async fn e2e_activemq_pure_redoer_100pct() {
     let fx: LoadFixture = load_fixture("load.yaml");
     let case = &fx.redoer;
     let engine_config = env_nonempty("SENZING_ENGINE_CONFIGURATION_JSON").expect("gated");
-    let env: Arc<SzEnvironmentCore> =
-        SzEnvironmentCore::get_instance(INSTANCE, &engine_config, false)
-            .expect("initialize Senzing environment");
+    let env = senzing(&engine_config);
     let engine = env.get_engine().expect("engine handle");
     let tag = unique("AMQ_REDO_SEED");
     for (i, name) in case.seed_names.iter().enumerate() {

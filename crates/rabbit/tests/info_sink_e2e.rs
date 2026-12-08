@@ -26,6 +26,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use sz_combined_consumer_core::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 
 const INSTANCE: &str = "sz_info_sink_e2e";
@@ -147,7 +148,7 @@ fn require_infra() -> bool {
 struct Repo {
     /// Engine config JSON pointing at the throwaway SQLite file.
     engine_config: String,
-    env: Arc<SzEnvironmentCore>,
+    env: Arc<SzEnv>,
     work: PathBuf,
 }
 
@@ -200,10 +201,14 @@ fn create_repo(base: &str) -> Repo {
         "SQL": {"CONNECTION": format!("sqlite3://na:na@{}", db.display())},
     })
     .to_string();
-    let env = SzEnvironmentCore::get_instance(INSTANCE, &engine_config, false)
-        .expect("initialize Senzing environment");
+    let env = Arc::new(
+        SzEnv::open(INSTANCE, &engine_config, false).expect("initialize Senzing environment"),
+    );
     let mgr = env.get_config_manager().expect("config manager");
-    let config = mgr.create_config().expect("create config from template");
+    let config = env
+        .environment()
+        .create_config()
+        .expect("create config from template");
     config
         .register_data_source(&fixture().data_source)
         .expect("register TEST");
@@ -1489,8 +1494,9 @@ fn e2e_redo_stats_line_follows_redo_stats_interval() {
     );
 }
 
-/// The redo fetcher cannot get an engine (the repository database cannot be
-/// opened, so `Sz_init` fails): FATAL, exit 255, in file mode.
+/// The repository database cannot be opened: FATAL, exit 255, in file mode.
+/// In v5 the startup session open (`SzSession_open`) is what opens it, so the
+/// failure surfaces there, before any worker or the redo fetcher starts.
 #[test]
 fn e2e_redo_fetcher_engine_failure_is_fatal() {
     let Some(repo) = repo() else { return };

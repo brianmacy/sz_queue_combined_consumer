@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use sz_rust_sdk::prelude::*;
+use sz_combined_consumer_core::senzing::SzEnv;
 
 use sz_combined_consumer_core::config::{
     CommonArgs, Config, DEFAULT_LONG_RECORD_SECS, DEFAULT_MQ_RECHECK_SECS, engine_config_from_env,
@@ -211,7 +211,7 @@ fn sqs_params(args: &Args) -> Result<SqsParams, String> {
 /// redo% < 100: build a tokio runtime for the SQS I/O layer only (engine calls
 /// run on the dedicated `sz-worker` OS threads, never on tokio workers) and run
 /// the SQS ingestion loop, then apply the shared use-after-free exit discipline.
-fn run_sqs(config: Config, params: SqsParams, env: Arc<SzEnvironmentCore>) -> ! {
+fn run_sqs(config: Config, params: SqsParams, env: Arc<SzEnv>) -> ! {
     queue_run::run_queue_mode(
         sqs::run(&config, &params, env),
         &queue_run::ExitLogs {

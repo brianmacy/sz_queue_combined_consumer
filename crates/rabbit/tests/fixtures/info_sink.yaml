@@ -78,7 +78,9 @@ markers:
   resume_prefix: "safe resume with --skip-lines "
   input_exhausted: "file input exhausted"
   fetch_failed: "Error retrieving redo record"
-  engine_init_failed: "redo fetcher: failed to get engine"
+  # v5: the repository is opened by the startup session open (runtime::init_environment);
+  # a per-thread get_engine() only wraps that session and cannot fail on the database.
+  engine_init_failed: "Failed to initialize Senzing environment"
   close_stuck: "sz_is_close did not return"
   flush_stuck: "a timed sz_is_flush did not return"
   flush_failed: "INFO sink flush failed"

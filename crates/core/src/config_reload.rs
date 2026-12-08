@@ -2,9 +2,11 @@
 //! process restart.
 //!
 //! Senzing does not auto-update a running engine when the registered default
-//! config changes: the engine keeps the config it was initialized with until
-//! [`SzEnvironment::reinitialize`] is called. That call is documented
-//! thread-safe and leaves existing `get_engine()` handles valid. This module
+//! config changes: the session keeps the config it was opened with until
+//! [`SzSession::reinitialize`] is called on it (v5; v4 had it on the
+//! environment). That call switches the session in place: calls in flight finish
+//! on the config they started with, and the engine handles every worker derived
+//! from the session (they hold only the session handle) stay valid. This module
 //! lets an operator bump the registered default (e.g. apply a
 //! `setGenericThreshold ... behavior:NAME ... sendToRedo:"No"` tweak) and have
 //! every worker in every process converge onto it within one poll interval — no
@@ -46,6 +48,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 use tracing::{info, warn};
 
@@ -90,7 +93,7 @@ fn poll_interval() -> Option<Duration> {
 /// PERIODIC trigger: called by every looping engine thread. A cheap no-op (one
 /// relaxed atomic load) unless this thread wins the once-per-interval CAS race,
 /// in which case it does the default-config check and reinitializes if drifted.
-pub fn poll(env: &SzEnvironmentCore) {
+pub fn poll(env: &SzEnv) {
     let Some(interval) = poll_interval() else {
         return;
     };
@@ -116,7 +119,7 @@ pub fn poll(env: &SzEnvironmentCore) {
 /// or a concurrent one — and the caller should RETRY the operation once). Returns
 /// `false` if the default is unchanged (the error is genuine; propagate it) or the
 /// check itself failed.
-pub fn reinit_if_stale(env: &SzEnvironmentCore) -> bool {
+pub fn reinit_if_stale(env: &SzEnv) -> bool {
     match reconcile(env) {
         Ok(reinit_warranted) => reinit_warranted,
         Err(e) => {
@@ -136,7 +139,7 @@ pub fn reinit_if_stale(env: &SzEnvironmentCore) -> bool {
 ///
 /// Returns `Ok(true)` iff a reinit was warranted at entry (performed here or by a
 /// peer), `Ok(false)` if the process was already on the registered default.
-fn reconcile(env: &SzEnvironmentCore) -> Result<bool, SzError> {
+fn reconcile(env: &SzEnv) -> Result<bool, SzError> {
     let default = env.get_config_manager()?.get_default_config_id()?;
     let adopted = ADOPTED_DEFAULT.load(Ordering::Relaxed);
     // First observation before startup seeding ran: adopt the current default WITHOUT
@@ -163,7 +166,11 @@ fn reconcile(env: &SzEnvironmentCore) -> Result<bool, SzError> {
         "CONFIG REFRESHED: registered default {adopted} -> {default}; reinitialize({default}) done \
          (engine active id reports {active}; see GDEV-4313)"
     );
-    match env.get_product().and_then(|p| p.get_license()) {
+    match env
+        .environment()
+        .get_product()
+        .and_then(|p| p.get_license())
+    {
         Ok(lic) => info!("LICENSE AFTER REINIT: {lic}"),
         Err(e) => warn!("get_license after reinit failed: {e}"),
     }
@@ -175,7 +182,7 @@ fn reconcile(env: &SzEnvironmentCore) -> Result<bool, SzError> {
 /// Seeding here means the first periodic [`poll`] is a clean no-op instead of a
 /// spurious reinit. The active id is logged only for GDEV-4313 visibility — it is NOT
 /// used for the reload decision.
-pub fn log_startup_config(env: &SzEnvironmentCore) {
+pub fn log_startup_config(env: &SzEnv) {
     let active = env.get_active_config_id();
     let default = env
         .get_config_manager()

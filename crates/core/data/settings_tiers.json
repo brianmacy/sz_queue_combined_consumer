@@ -1,0 +1,6 @@
+{
+  "comment": "Which top-level groups of SENZING_ENGINE_CONFIGURATION_JSON belong to a v5 SESSION (one repository) and which to the process-wide RUNTIME. Mirrors sz-tools crates/sz-common/data/settings_tiers.yaml, which mirrors the engine's allow-list (G2 dev/data/settings_tiers.yaml). Every group not named as a session group, and not a cluster group, is a runtime group; names compare case-insensitively. A group in the wrong tier is refused by the engine (SENZ9810), so a change here must follow a change there. Cluster groups are session groups too: every string value of cluster_map_group, and each {group, key} in cluster_name_keys.",
+  "session_groups": ["SQL", "HYBRID", "DATA_ENCRYPTION", "ER", "LDR", "STORE"],
+  "cluster_map_group": "HYBRID",
+  "cluster_name_keys": [{ "group": "SQL", "key": "DEFAULT_HYBRID_CLUSTER" }]
+}

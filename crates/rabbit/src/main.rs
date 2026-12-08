@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use sz_rust_sdk::prelude::*;
+use sz_combined_consumer_core::senzing::SzEnv;
 
 use sz_combined_consumer_core::config::{
     CommonArgs, Config, DEFAULT_MQ_RECHECK_SECS, engine_config_from_env, resolve_prefetch,
@@ -162,7 +162,7 @@ fn validate_topology(
 /// redo% < 100: tokio runtime for the AMQP I/O layer only (worker_threads
 /// pinned to 2 — see [`queue_run::run_queue_mode`]), then the shared
 /// use-after-free exit discipline.
-fn run_combined(config: Config, env: Arc<SzEnvironmentCore>) -> ! {
+fn run_combined(config: Config, env: Arc<SzEnv>) -> ! {
     queue_run::run_queue_mode(
         combined::run(config, env),
         &queue_run::ExitLogs {

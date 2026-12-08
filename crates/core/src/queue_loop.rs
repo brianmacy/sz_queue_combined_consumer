@@ -26,8 +26,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::senzing::SzEnv;
 use anyhow::{Context, Result};
-use sz_rust_sdk::prelude::*;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 
@@ -241,7 +241,7 @@ impl DepthProbe {
 /// failure stops the already-spawned workers/fetcher via `RUNNING`).
 pub async fn run<T, C>(
     config: &Config,
-    env: Arc<SzEnvironmentCore>,
+    env: Arc<SzEnv>,
     connect: C,
     policy: Policy,
 ) -> Result<RunOutcome>
@@ -260,7 +260,7 @@ where
 
 async fn run_inner<T, C>(
     config: &Config,
-    env: Arc<SzEnvironmentCore>,
+    env: Arc<SzEnv>,
     connect: C,
     policy: Policy,
 ) -> Result<RunOutcome>

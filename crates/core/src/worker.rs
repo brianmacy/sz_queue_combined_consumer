@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::senzing::SzEnv;
 use sz_rust_sdk::prelude::*;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info, warn};
@@ -163,7 +164,7 @@ pub struct RedoSide {
 pub struct WorkerCtx {
     pub worker_id: usize,
     pub class: Class,
-    pub env: Arc<SzEnvironmentCore>,
+    pub env: Arc<SzEnv>,
     pub load: Option<LoadSide>,
     pub redo: Option<RedoSide>,
     pub add_flags: Option<SzFlags>,

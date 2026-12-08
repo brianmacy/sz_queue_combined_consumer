@@ -56,7 +56,7 @@ use fe2o3_amqp::types::messaging::Body;
 use fe2o3_amqp::types::primitives::{Symbol, Value};
 use fe2o3_amqp::{Receiver, Session};
 use sz_activemq_amqp::{body_bytes, open_connection, open_error_is_permanent, queue_source};
-use sz_rust_sdk::prelude::*;
+use sz_combined_consumer_core::senzing::SzEnv;
 use tracing::{error, info, warn};
 
 use sz_combined_consumer_core::config::Config;
@@ -96,7 +96,7 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(5);
 pub async fn run(
     config: &Config,
     params: ActiveMqParams,
-    env: Arc<SzEnvironmentCore>,
+    env: Arc<SzEnv>,
     connect_timeout: Option<Duration>,
 ) -> Result<RunOutcome> {
     let threads = config.threads;

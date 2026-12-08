@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::senzing::SzEnv;
 use anyhow::{Context, Result};
-use sz_rust_sdk::prelude::*;
 use tokio::sync::{Notify, mpsc};
 
 use crate::config::Config;
@@ -89,7 +89,7 @@ async fn wait_until_finished(handles: &[JoinHandle<()>], deadline: Instant) -> b
 /// Spawns the redo fetcher (only when redo% > 0) and the `threads` engine
 /// workers wired to fresh bridge channels. At redo% = 0 the process issues
 /// ZERO redo-related calls: no channel, no fetcher (design §3).
-pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnvironmentCore>) -> Result<EnginePool> {
+pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnv>) -> Result<EnginePool> {
     let threads = config.threads;
     let redo_pref = config.redo_pref_workers();
 
