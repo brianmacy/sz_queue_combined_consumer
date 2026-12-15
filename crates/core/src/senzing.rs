@@ -176,10 +176,17 @@ impl SzEnv {
         let tiers = split_engine_config(engine_config)
             .map_err(|e| SzError::configuration(e.to_string()))?;
         let env = SzEnvironmentCore::get_instance(instance_name, &tiers.runtime)?;
+        // SZ_CONSUMER_LOG_LEVEL=warn|info lowers the non-trace level for a diagnostic run (engine WARN/INFO
+        // lines); unset or any other value keeps ERROR.
+        let quiet_level = match std::env::var("SZ_CONSUMER_LOG_LEVEL").as_deref() {
+            Ok("warn") => SzLogLevel::Warn,
+            Ok("info") => SzLogLevel::Info,
+            _ => SzLogLevel::Error,
+        };
         env.get_logging()?.set_default_log_level(if debug_trace {
             SzLogLevel::Trace
         } else {
-            SzLogLevel::Error
+            quiet_level
         })?;
         let session = env
             .session_builder()

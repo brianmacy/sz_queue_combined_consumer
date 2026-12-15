@@ -102,6 +102,7 @@ verbatim-compatible with the sibling drivers.
 | Env (CLI) | Default | Meaning |
 |---|---|---|
 | `SENZING_ENGINE_CONFIGURATION_JSON` | required | engine settings JSON (validated as JSON at startup; split into the v5 runtime and session tiers) |
+| `SZ_CONSUMER_LOG_LEVEL` | ERROR | `warn` or `info` lowers the engine's log level for a diagnostic run (engine WARN lines); TRACE still comes from the debug-trace option |
 | `SENZING_REDO_PERCENT` (`--redo-percent`) | **20** | ∈ [0,100]; see table above. Size UP until SYS_EVAL_QUEUE stays flat during load. |
 | `SENZING_THREADS_PER_PROCESS` (`--threads-per-process`) | **12** | worker pool size (0 → CPU count, compat foot-gun) |
 | `SENZING_AMQP_URL` (`-u`/`--url`) | required iff redo% < 100 | RabbitMQ URL |
