@@ -4,6 +4,11 @@ Sections headed `0.5.0 — …` ship in tag `v0.5.0` (2026-10-16); sections head
 
 ## Unreleased
 
+* **Docs: leave `SENZING_REDO_PERCENT` at the default.** The README told users to
+  raise it until `SYS_EVAL_QUEUE` stays flat during the load. A growing backlog during
+  the load is expected; keeping it flat re-evaluates entities on every touch, which is
+  more total work.
+
 * **ActiveMQ: retry an unreachable broker at startup.** New `--reconnect-timeout`
   / `SENZING_ACTIVEMQ_RECONNECT_TIMEOUT` (default 300 s, `0` = forever): the
   startup connect retries transient errors every 5 s (30 s per attempt) instead
