@@ -62,7 +62,7 @@ the redo tail. Here the same capacity flows to whichever work exists:
 |---|---|---|
 | 0 | Pure loader. No redo fetcher, zero redo-related calls. | `sz_rabbit_consumer` |
 | 100 | Pure redoer. No broker connection is opened and no tokio runtime is built; the broker URL/queue settings may be unset. | `sz_simple_redoer` |
-| (0,100) | While the MQ is busy, redo gets exactly \|B\|/N of the pool (a hard share — size it for load-phase keep-up). When the MQ drains, ALL workers fall into redo automatically; a new publish flips them back instantly (push-based, no polling). | both |
+| (0,100) | While the MQ is busy, redo gets exactly \|B\|/N of the pool (a hard share; leave it at the default — see `SENZING_REDO_PERCENT` below). When the MQ drains, ALL workers fall into redo automatically; a new publish flips them back instantly (push-based, no polling). | both |
 
 ## Concurrency model
 
@@ -98,7 +98,7 @@ verbatim-compatible with the sibling drivers.
 | Env (CLI) | Default | Meaning |
 |---|---|---|
 | `SENZING_ENGINE_CONFIGURATION_JSON` | required | engine init JSON (validated as JSON at startup) |
-| `SENZING_REDO_PERCENT` (`--redo-percent`) | **20** | ∈ [0,100]; see table above. Size UP until SYS_EVAL_QUEUE stays flat during load. |
+| `SENZING_REDO_PERCENT` (`--redo-percent`) | **20** | ∈ [0,100]; see table above. Leave at the default. A SYS_EVAL_QUEUE backlog that grows during the load is expected and efficient: an entity touched many times is re-evaluated once, after its last touch. Raising this to keep the backlog flat re-evaluates entities on every touch, which is more total work. |
 | `SENZING_THREADS_PER_PROCESS` (`--threads-per-process`) | **12** | worker pool size (0 → CPU count, compat foot-gun) |
 | `SENZING_AMQP_URL` (`-u`/`--url`) | required iff redo% < 100 | RabbitMQ URL |
 | `SENZING_RABBITMQ_QUEUE` (`-q`/`--queue`) | required iff redo% < 100 | source queue (must exist; passive declare) |
