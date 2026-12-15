@@ -23,6 +23,19 @@
 //!
 //! Locks are held only for the (non-blocking) `try_recv` itself, never across
 //! an engine call — the redoer's proven discipline.
+//!
+//! # Three classes (replicate is optional)
+//!
+//! With a replicate work class configured there are three sources and three
+//! preference classes. Every class polls ALL present sources in a fixed order
+//! (see [`try_order`]): load-preferring `load, redo, replicate`; redo-preferring
+//! `redo, load, replicate`; replicate-preferring `replicate, load, redo`. The
+//! split ([`worker_class`]) guarantees each configured class at least one
+//! preferring worker, so a flood on one source never starves another, and the
+//! priority load > redo > replicate holds by majority of preferring workers
+//! and by try order. With replicate absent the order degenerates to the exact
+//! two-source behaviour above. The same non-blocking pass and SHORT_POLL /
+//! IDLE_BACKOFF discipline applies to all three.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -35,11 +48,13 @@ use sz_rust_sdk::prelude::*;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info, warn};
 
-use crate::info_sink::InfoKind;
+use crate::handler::{HandlerHandle, HandlerResult};
+use crate::info_sink::{InfoKind, InfoSinkHandle};
 use crate::record::{ErrorClass, RecordInfo, classify_error, logging_id};
+use crate::replicate::{ReplicateHandler, ReplicateJob, Settled};
 use crate::stats::{
-    ERRORS, LOAD_BUSY_NS, REDO_BUSY_NS, REDO_IN_FLIGHT, REDOS_DROPPED, REDOS_PROCESSED, RUNNING,
-    WORKER_FATAL, start_time,
+    ERRORS, LOAD_BUSY_NS, REDO_BUSY_NS, REDO_IN_FLIGHT, REDOS_DROPPED, REDOS_PROCESSED,
+    REPLICATE_BUSY_NS, REPLICATES_FAILED, REPLICATES_PROCESSED, RUNNING, WORKER_FATAL, start_time,
 };
 
 /// Bit 62, the Senzing `SZ_WITH_INFO` flag (equals `SzFlags::WITH_INFO`). As of
@@ -124,16 +139,44 @@ pub struct Outcome {
 pub enum Class {
     LoadPreferring,
     RedoPreferring,
+    ReplicatePreferring,
 }
 
-/// Static class of worker `worker_id` given |B| = `redo_pref` redo-preferring
-/// workers: ids `0..redo_pref` prefer redo, the rest prefer load. The ONE split
-/// rule shared by every run path (AMQP, SQS, file) so they cannot drift.
-pub fn worker_class(worker_id: usize, redo_pref: usize) -> Class {
+/// Static class of worker `worker_id` given `redo_pref` redo-preferring and
+/// `replicate_pref` replicate-preferring workers: ids `0..redo_pref` prefer
+/// redo, the next `replicate_pref` prefer replicate, the rest prefer load. The
+/// ONE split rule shared by every run path (AMQP, SQS, file) so they cannot
+/// drift. Counts come from [`crate::config::redo_preferring_count`] /
+/// [`crate::config::replicate_preferring_count`]; `replicate_pref` is 0
+/// whenever no replicate class exists.
+pub fn worker_class(worker_id: usize, redo_pref: usize, replicate_pref: usize) -> Class {
     if worker_id < redo_pref {
         Class::RedoPreferring
+    } else if worker_id < redo_pref + replicate_pref {
+        Class::ReplicatePreferring
     } else {
         Class::LoadPreferring
+    }
+}
+
+/// A work source a worker can take from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkSource {
+    Load,
+    Redo,
+    Replicate,
+}
+
+/// The order in which a worker of `class` polls the sources in one
+/// non-blocking pass: its own first, then load, then the remaining one. Load is
+/// the second choice for both non-load classes so priority load > redo >
+/// replicate holds when a preferred source is empty.
+pub fn try_order(class: Class) -> [WorkSource; 3] {
+    use WorkSource::{Load, Redo, Replicate};
+    match class {
+        Class::LoadPreferring => [Load, Redo, Replicate],
+        Class::RedoPreferring => [Redo, Load, Replicate],
+        Class::ReplicatePreferring => [Replicate, Load, Redo],
     }
 }
 
@@ -160,6 +203,17 @@ pub struct RedoSide {
     pub in_flight: Arc<Mutex<RedoInFlight>>,
 }
 
+/// The replicate-side wiring a worker needs (present iff a replicate class is
+/// configured).
+#[derive(Clone)]
+pub struct ReplicateSide {
+    pub rx: Arc<Mutex<std::sync::mpsc::Receiver<ReplicateJob>>>,
+    /// Finished jobs go back to the fetcher thread, which settles them with the
+    /// source.
+    pub settle_tx: std::sync::mpsc::Sender<Settled>,
+    pub handler: Arc<dyn ReplicateHandler>,
+}
+
 /// Everything one worker thread needs (bundled to keep the spawn site tidy).
 pub struct WorkerCtx {
     pub worker_id: usize,
@@ -167,11 +221,14 @@ pub struct WorkerCtx {
     pub env: Arc<SzEnv>,
     pub load: Option<LoadSide>,
     pub redo: Option<RedoSide>,
+    pub replicate: Option<ReplicateSide>,
     pub add_flags: Option<SzFlags>,
     pub redo_flags: Option<SzFlags>,
     pub want_info: bool,
     /// Optional record transform applied before `add_record`.
     pub transform: crate::transform::TransformHandle,
+    /// What a load worker does with a record (default: `add_record`).
+    pub handler: HandlerHandle,
     /// Optional INFO sink receiving every add / redo INFO payload.
     pub info_sink: crate::info_sink::InfoSinkHandle,
     /// Redo throughput line cadence (`--redo-stats-interval`, >= 1).
@@ -189,11 +246,13 @@ pub fn worker_loop(ctx: WorkerCtx) {
         }
     };
 
-    match (&ctx.load, &ctx.redo) {
-        (Some(_), None) => pure_load_loop(&ctx, engine.as_ref()),
-        (None, Some(_)) => pure_redo_loop(&ctx, engine.as_ref()),
-        (Some(_), Some(_)) => mixed_loop(&ctx, engine.as_ref()),
-        (None, None) => unreachable!("worker requires at least one work source"),
+    // The pure endpoints keep their exact dispatch; anything with a second
+    // source (redo and/or replicate) is the non-blocking mixed loop.
+    match (&ctx.load, &ctx.redo, &ctx.replicate) {
+        (Some(_), None, None) => pure_load_loop(&ctx, engine.as_ref()),
+        (None, Some(_), None) => pure_redo_loop(&ctx, engine.as_ref()),
+        (None, None, None) => unreachable!("worker requires at least one work source"),
+        _ => mixed_loop(&ctx, engine.as_ref()),
     }
     debug!("worker {} finished", ctx.worker_id);
 }
@@ -282,6 +341,7 @@ fn pure_redo_loop(ctx: &WorkerCtx, engine: &dyn SzEngine) {
 enum Next {
     Load(LoadItem),
     Redo(RedoJob),
+    Replicate(ReplicateJob),
 }
 
 enum TryOutcome<T> {
@@ -308,48 +368,110 @@ fn try_recv_redo(redo: &RedoSide) -> TryOutcome<RedoJob> {
     }
 }
 
-/// Mixed mode (0 < redo% < 100): non-blocking preferred-channel dispatch with
-/// cross-over fallback (see module docs). A worker exits when BOTH channels
+fn try_recv_replicate(rep: &ReplicateSide) -> TryOutcome<ReplicateJob> {
+    let rx = rep.rx.lock().unwrap_or_else(PoisonError::into_inner);
+    match rx.try_recv() {
+        Ok(job) => TryOutcome::Item(job),
+        Err(std::sync::mpsc::TryRecvError::Empty) => TryOutcome::Empty,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => TryOutcome::Closed,
+    }
+}
+
+/// One worker's view of the sources it can take from, with per-source
+/// "still open" state: a closed-and-drained source is never polled again.
+struct Sources<'a> {
+    load: Option<&'a LoadSide>,
+    redo: Option<&'a RedoSide>,
+    replicate: Option<&'a ReplicateSide>,
+    load_open: bool,
+    redo_open: bool,
+    replicate_open: bool,
+}
+
+/// The result of one non-blocking pass over the sources.
+enum Poll {
+    Item(Next),
+    /// Nothing available now; at least one source is still open.
+    Idle,
+    /// Every source is closed and drained -> graceful exit.
+    Drained,
+}
+
+impl<'a> Sources<'a> {
+    fn new(
+        load: Option<&'a LoadSide>,
+        redo: Option<&'a RedoSide>,
+        replicate: Option<&'a ReplicateSide>,
+    ) -> Self {
+        Self {
+            load,
+            redo,
+            replicate,
+            load_open: load.is_some(),
+            redo_open: redo.is_some(),
+            replicate_open: replicate.is_some(),
+        }
+    }
+
+    /// One non-blocking pass in `class`'s [`try_order`].
+    fn poll(&mut self, class: Class) -> Poll {
+        for source in try_order(class) {
+            let outcome = match source {
+                WorkSource::Load => match self.load.filter(|_| self.load_open) {
+                    Some(load) => try_recv_load(load).map(Next::Load),
+                    None => continue,
+                },
+                WorkSource::Redo => match self.redo.filter(|_| self.redo_open) {
+                    Some(redo) => try_recv_redo(redo).map(Next::Redo),
+                    None => continue,
+                },
+                WorkSource::Replicate => match self.replicate.filter(|_| self.replicate_open) {
+                    Some(rep) => try_recv_replicate(rep).map(Next::Replicate),
+                    None => continue,
+                },
+            };
+            match outcome {
+                TryOutcome::Item(next) => return Poll::Item(next),
+                TryOutcome::Empty => {}
+                TryOutcome::Closed => match source {
+                    WorkSource::Load => self.load_open = false,
+                    WorkSource::Redo => self.redo_open = false,
+                    WorkSource::Replicate => self.replicate_open = false,
+                },
+            }
+        }
+        if self.load_open || self.redo_open || self.replicate_open {
+            Poll::Idle
+        } else {
+            Poll::Drained
+        }
+    }
+}
+
+impl<T> TryOutcome<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> TryOutcome<U> {
+        match self {
+            Self::Item(t) => TryOutcome::Item(f(t)),
+            Self::Empty => TryOutcome::Empty,
+            Self::Closed => TryOutcome::Closed,
+        }
+    }
+}
+
+/// Mixed mode (more than one source): non-blocking preferred-source dispatch
+/// with cross-over fallback (see module docs). A worker exits when ALL sources
 /// are closed and drained.
 fn mixed_loop(ctx: &WorkerCtx, engine: &dyn SzEngine) {
-    let load = ctx.load.as_ref().expect("mixed_loop requires load side");
-    let redo = ctx.redo.as_ref().expect("mixed_loop requires redo side");
-    let mut load_open = true;
-    let mut redo_open = true;
+    let mut sources = Sources::new(ctx.load.as_ref(), ctx.redo.as_ref(), ctx.replicate.as_ref());
 
     'outer: loop {
         let mut idle_passes: u32 = 0;
         let next = loop {
-            let prefer_redo = ctx.class == Class::RedoPreferring;
-            let mut got: Option<Next> = None;
-            // One non-blocking pass over both channels, preferred first.
-            for pick_redo in [prefer_redo, !prefer_redo] {
-                if pick_redo && redo_open {
-                    match try_recv_redo(redo) {
-                        TryOutcome::Item(job) => {
-                            got = Some(Next::Redo(job));
-                            break;
-                        }
-                        TryOutcome::Empty => {}
-                        TryOutcome::Closed => redo_open = false,
-                    }
-                } else if !pick_redo && load_open {
-                    match try_recv_load(load) {
-                        TryOutcome::Item(item) => {
-                            got = Some(Next::Load(item));
-                            break;
-                        }
-                        TryOutcome::Empty => {}
-                        TryOutcome::Closed => load_open = false,
-                    }
-                }
-            }
-            if let Some(next) = got {
-                break next;
-            }
-            if !load_open && !redo_open {
-                // Both sources closed and drained -> graceful exit.
-                break 'outer;
+            match sources.poll(ctx.class) {
+                Poll::Item(next) => break next,
+                // Every source closed and drained -> graceful exit.
+                Poll::Drained => break 'outer,
+                Poll::Idle => {}
             }
             idle_passes += 1;
             thread::sleep(if idle_passes <= SHORT_POLL_PASSES {
@@ -359,8 +481,26 @@ fn mixed_loop(ctx: &WorkerCtx, engine: &dyn SzEngine) {
             });
         };
         let keep_going = match next {
-            Next::Load(item) => process_load(ctx, engine, load, item),
-            Next::Redo(job) => process_redo(ctx, engine, redo, job),
+            Next::Load(item) => process_load(
+                ctx,
+                engine,
+                ctx.load.as_ref().expect("a load item implies a load side"),
+                item,
+            ),
+            Next::Redo(job) => process_redo(
+                ctx,
+                engine,
+                ctx.redo.as_ref().expect("a redo job implies a redo side"),
+                job,
+            ),
+            Next::Replicate(job) => {
+                let rep = ctx
+                    .replicate
+                    .as_ref()
+                    .expect("a replicate job implies a replicate side");
+                process_replicate(ctx, engine, rep, job);
+                true
+            }
         };
         if !keep_going {
             break;
@@ -450,32 +590,48 @@ fn apply_transform<'a>(
     Err(reason)
 }
 
-/// `add_record` with the stale-config retry, mapped to a delivery [`Action`].
+/// The record handler (default `add_record`) with the stale-config retry,
+/// mapped to a delivery [`Action`].
 fn add_record_action(
     ctx: &WorkerCtx,
     engine: &dyn SzEngine,
     body_str: &str,
     info: &RecordInfo,
 ) -> Action {
-    let mut result = engine.add_record(&info.data_source, &info.record_id, body_str, ctx.add_flags);
+    let handler = &ctx.handler.0;
+    let mut result = handler.handle(engine, body_str, info, ctx.add_flags);
     if result.is_err() && crate::config_reload::reinit_if_stale(&ctx.env) {
         // The registered default config drifted; the engine has been
         // reinitialized (handles stay valid) — retry the record once.
-        result = engine.add_record(&info.data_source, &info.record_id, body_str, ctx.add_flags);
+        result = handler.handle(engine, body_str, info, ctx.add_flags);
     }
+    finish_add(ctx.worker_id, &ctx.info_sink, ctx.want_info, info, result)
+}
+
+/// Maps a handler result to the delivery [`Action`]. The INFO sink is written
+/// BEFORE the ack is produced (C3): the `Ack` below is only reachable after
+/// `info_sink.write` returned `Ok`, so a sink failure can never be
+/// acknowledged.
+fn finish_add(
+    worker_id: usize,
+    info_sink: &InfoSinkHandle,
+    want_info: bool,
+    info: &RecordInfo,
+    result: Result<HandlerResult, SzError>,
+) -> Action {
     match result {
-        Ok(resp) => match ctx.info_sink.write(InfoKind::Add, &resp) {
+        Ok(HandlerResult { info: resp, kind }) => match info_sink.write(kind, &resp) {
             // The record IS in the repository, but its INFO is not persisted:
             // never report it as loaded (no ack / no watermark advance), so a
             // redelivery or resume re-adds it and re-emits the INFO.
             Err(e) => {
                 error!(
-                    "worker {}: {e} [{} : {}]",
-                    ctx.worker_id, info.data_source, info.record_id
+                    "worker {worker_id}: {e} [{} : {}]",
+                    info.data_source, info.record_id
                 );
                 Action::Fatal(e)
             }
-            Ok(()) => Action::Ack(if ctx.want_info { Some(resp) } else { None }),
+            Ok(()) => Action::Ack(if want_info { Some(resp) } else { None }),
         },
         Err(e) => match classify_error(&e) {
             ErrorClass::BadInputOrTimeout => {
@@ -483,14 +639,47 @@ fn add_record_action(
                 // file); this is the only place the engine error text
                 // is known, so log WHY here.
                 warn!(
-                    "REJECTING due to bad data or timeout [worker {}]: {} : {} -> {e}",
-                    ctx.worker_id, info.data_source, info.record_id
+                    "REJECTING due to bad data or timeout [worker {worker_id}]: {} : {} -> {e}",
+                    info.data_source, info.record_id
                 );
                 Action::RejectNoRequeue(e.to_string())
             }
             ErrorClass::Fatal => Action::Fatal(e.to_string()),
         },
     }
+}
+
+/// Processes one replicate job: the handler decides what to do with it, the
+/// outcome is counted, and the job is settled back to the source (which owns
+/// the requeue decision). A handler error is a FAILED job, not a fatal run.
+fn process_replicate(
+    ctx: &WorkerCtx,
+    engine: &dyn SzEngine,
+    rep: &ReplicateSide,
+    job: ReplicateJob,
+) {
+    // Live-config-reload check (throttled process-globally; see config_reload).
+    crate::config_reload::poll(&ctx.env);
+
+    let t0 = Instant::now();
+    let result = rep.handler.replicate(engine, &job);
+    REPLICATE_BUSY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ok = match result {
+        Ok(()) => {
+            REPLICATES_PROCESSED.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            warn!(
+                "REPLICATE FAILED [worker {}]: job {} -> {e}",
+                ctx.worker_id, job.id
+            );
+            REPLICATES_FAILED.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    };
+    // The fetcher may already be gone (shutdown): nothing to settle to.
+    let _ = rep.settle_tx.send((job, ok));
 }
 
 /// Processes one redo record. Redo outcomes are terminal here (no broker
@@ -690,7 +879,7 @@ mod tests {
 
     #[test]
     fn worker_class_splits_first_b_ids_to_redo() {
-        let classes: Vec<Class> = (0..5).map(|id| worker_class(id, 2)).collect();
+        let classes: Vec<Class> = (0..5).map(|id| worker_class(id, 2, 0)).collect();
         assert_eq!(
             classes,
             vec![
@@ -701,11 +890,383 @@ mod tests {
                 Class::LoadPreferring,
             ]
         );
-        assert_eq!(worker_class(0, 0), Class::LoadPreferring);
+        assert_eq!(worker_class(0, 0, 0), Class::LoadPreferring);
     }
 
     #[test]
     fn with_info_bit_is_bit_62() {
         assert_eq!(SZ_WITH_INFO_BITS, 1u64 << 62);
+    }
+
+    // --- three-class split ----------------------------------------------------
+
+    #[test]
+    fn worker_class_splits_redo_then_replicate_then_load() {
+        let classes: Vec<Class> = (0..10).map(|id| worker_class(id, 2, 1)).collect();
+        assert_eq!(
+            classes,
+            [
+                vec![Class::RedoPreferring; 2],
+                vec![Class::ReplicatePreferring],
+                vec![Class::LoadPreferring; 7],
+            ]
+            .concat()
+        );
+        // No redo: replicate takes the first ids.
+        assert_eq!(worker_class(0, 0, 2), Class::ReplicatePreferring);
+        assert_eq!(worker_class(2, 0, 2), Class::LoadPreferring);
+    }
+
+    /// The building-block shape (10 workers: 20% redo, 10% replicate) through
+    /// the shared count functions: every class has preferring workers and load
+    /// keeps the majority.
+    #[test]
+    fn ten_workers_split_two_redo_one_replicate_seven_load() {
+        let redo = crate::config::redo_preferring_count(10, 20);
+        let rep = crate::config::replicate_preferring_count(10, 10);
+        assert_eq!((redo, rep), (2, 1));
+        let count = |c| {
+            (0..10)
+                .filter(|&id| worker_class(id, redo, rep) == c)
+                .count()
+        };
+        assert_eq!(count(Class::RedoPreferring), 2);
+        assert_eq!(count(Class::ReplicatePreferring), 1);
+        assert_eq!(count(Class::LoadPreferring), 7);
+    }
+
+    #[test]
+    fn try_orders_are_load_redo_replicate_priority_after_the_preferred_source() {
+        use WorkSource::{Load, Redo, Replicate};
+        assert_eq!(try_order(Class::LoadPreferring), [Load, Redo, Replicate]);
+        assert_eq!(try_order(Class::RedoPreferring), [Redo, Load, Replicate]);
+        assert_eq!(
+            try_order(Class::ReplicatePreferring),
+            [Replicate, Load, Redo]
+        );
+    }
+
+    // --- dispatch over real channels ------------------------------------------
+
+    struct NoopReplicate;
+    impl ReplicateHandler for NoopReplicate {
+        fn replicate(&self, _: &dyn SzEngine, _: &ReplicateJob) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// The three sides over real channels, pre-loaded with `loads`, `redos`
+    /// and `reps` items. The senders are returned so a test controls closing.
+    struct Rig {
+        load: LoadSide,
+        redo: RedoSide,
+        rep: ReplicateSide,
+        load_tx: mpsc::Sender<LoadItem>,
+        redo_tx: std::sync::mpsc::SyncSender<RedoJob>,
+        rep_tx: std::sync::mpsc::SyncSender<ReplicateJob>,
+    }
+
+    fn rig(loads: usize, redos: usize, reps: usize) -> Rig {
+        let (load_tx, work_rx) = mpsc::channel::<LoadItem>(loads.max(1));
+        let (result_tx, _result_rx) = mpsc::channel::<Outcome>(1);
+        for tag in 0..loads {
+            load_tx
+                .try_send(LoadItem {
+                    delivery_tag: tag as u64,
+                    body: Vec::new(),
+                    info: RecordInfo::empty(),
+                })
+                .expect("load channel has room");
+        }
+        let (redo_tx, redo_rx) = std::sync::mpsc::sync_channel::<RedoJob>(redos.max(1));
+        for id in 0..redos {
+            redo_tx.send((id, String::new())).unwrap();
+        }
+        let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel::<ReplicateJob>(reps.max(1));
+        for id in 0..reps {
+            rep_tx
+                .send(ReplicateJob {
+                    id: id.to_string(),
+                    payload: String::new(),
+                })
+                .unwrap();
+        }
+        let (settle_tx, _settle_rx) = std::sync::mpsc::channel::<Settled>();
+        Rig {
+            load: LoadSide {
+                work_rx: Arc::new(Mutex::new(work_rx)),
+                result_tx,
+                started: Arc::default(),
+                shutdown_notify: Arc::new(Notify::new()),
+            },
+            redo: RedoSide {
+                redo_rx: Arc::new(Mutex::new(redo_rx)),
+                in_flight: Arc::default(),
+            },
+            rep: ReplicateSide {
+                rx: Arc::new(Mutex::new(rep_rx)),
+                settle_tx,
+                handler: Arc::new(NoopReplicate),
+            },
+            load_tx,
+            redo_tx,
+            rep_tx,
+        }
+    }
+
+    fn which(p: Poll) -> Option<WorkSource> {
+        match p {
+            Poll::Item(Next::Load(_)) => Some(WorkSource::Load),
+            Poll::Item(Next::Redo(_)) => Some(WorkSource::Redo),
+            Poll::Item(Next::Replicate(_)) => Some(WorkSource::Replicate),
+            Poll::Idle | Poll::Drained => None,
+        }
+    }
+
+    /// With every source non-empty, the first pick of each class is its own.
+    #[test]
+    fn each_class_takes_its_preferred_source_first() {
+        use WorkSource::{Load, Redo, Replicate};
+        for (class, first) in [
+            (Class::LoadPreferring, Load),
+            (Class::RedoPreferring, Redo),
+            (Class::ReplicatePreferring, Replicate),
+        ] {
+            let r = rig(3, 3, 3);
+            let mut s = Sources::new(Some(&r.load), Some(&r.redo), Some(&r.rep));
+            assert_eq!(which(s.poll(class)), Some(first), "{class:?}");
+        }
+    }
+
+    /// A class whose preferred source is empty falls over in try order.
+    #[test]
+    fn an_empty_preferred_source_falls_over_in_try_order() {
+        use WorkSource::{Load, Redo, Replicate};
+        // replicate-pref, replicate empty: load first, then redo.
+        let r = rig(1, 1, 0);
+        let mut s = Sources::new(Some(&r.load), Some(&r.redo), Some(&r.rep));
+        let picks: Vec<_> = (0..3)
+            .map(|_| which(s.poll(Class::ReplicatePreferring)))
+            .collect();
+        assert_eq!(picks, [Some(Load), Some(Redo), None]);
+        // load-pref, load and redo empty: replicate is the last resort.
+        let r = rig(0, 0, 1);
+        let mut s = Sources::new(Some(&r.load), Some(&r.redo), Some(&r.rep));
+        assert_eq!(which(s.poll(Class::LoadPreferring)), Some(Replicate));
+    }
+
+    /// No starvation: while load is flooded (far more queued than the workers
+    /// can take) one worker of each class still gets its own work done, and the
+    /// load worker is the only one that takes load.
+    #[test]
+    fn a_flood_on_load_still_services_redo_and_replicate() {
+        const ROUNDS: usize = 60;
+        let r = rig(ROUNDS * 3, ROUNDS, ROUNDS);
+        let mut workers: Vec<(Class, Sources, [usize; 3])> = [
+            Class::LoadPreferring,
+            Class::RedoPreferring,
+            Class::ReplicatePreferring,
+        ]
+        .into_iter()
+        .map(|c| {
+            (
+                c,
+                Sources::new(Some(&r.load), Some(&r.redo), Some(&r.rep)),
+                [0; 3],
+            )
+        })
+        .collect();
+        for _ in 0..ROUNDS {
+            for (class, sources, got) in &mut workers {
+                let src = which(sources.poll(*class)).expect("work is available");
+                got[src as usize] += 1;
+            }
+        }
+        // Order of `got`: Load, Redo, Replicate (enum discriminants).
+        assert_eq!(workers[0].2, [ROUNDS, 0, 0], "load-pref takes only load");
+        assert_eq!(workers[1].2, [0, ROUNDS, 0], "redo-pref drains redo");
+        assert_eq!(
+            workers[2].2,
+            [0, 0, ROUNDS],
+            "replicate-pref drains replicate"
+        );
+    }
+
+    /// Priority load > redo > replicate when NO worker prefers the lower class:
+    /// replicate is only served once load and redo are empty.
+    #[test]
+    fn without_a_preferring_worker_replicate_waits_for_load_and_redo() {
+        use WorkSource::{Load, Redo, Replicate};
+        let r = rig(2, 2, 2);
+        let mut s = Sources::new(Some(&r.load), Some(&r.redo), Some(&r.rep));
+        let picks: Vec<_> = (0..6)
+            .map(|_| which(s.poll(Class::LoadPreferring)).unwrap())
+            .collect();
+        assert_eq!(picks, [Load, Load, Redo, Redo, Replicate, Replicate]);
+    }
+
+    /// Absent replicate = the historical two-source behaviour: only its own
+    /// two sources are polled, in the historical order.
+    #[test]
+    fn without_a_replicate_side_the_order_is_the_two_source_order() {
+        use WorkSource::{Load, Redo};
+        let r = rig(2, 2, 0);
+        let mut load_pref = Sources::new(Some(&r.load), Some(&r.redo), None);
+        let mut redo_pref = Sources::new(Some(&r.load), Some(&r.redo), None);
+        assert_eq!(which(load_pref.poll(Class::LoadPreferring)), Some(Load));
+        assert_eq!(which(redo_pref.poll(Class::RedoPreferring)), Some(Redo));
+    }
+
+    /// A worker exits only when EVERY present source is closed and drained.
+    #[test]
+    fn a_worker_drains_every_source_before_exiting() {
+        let Rig {
+            load,
+            redo,
+            rep,
+            load_tx,
+            redo_tx,
+            rep_tx,
+        } = rig(0, 1, 1);
+        let mut s = Sources::new(Some(&load), Some(&redo), Some(&rep));
+        drop((load_tx, redo_tx));
+        // Load and redo are closed, but redo still holds a job and replicate
+        // is open: neither Drained nor an early exit.
+        assert_eq!(which(s.poll(Class::LoadPreferring)), Some(WorkSource::Redo));
+        assert!(matches!(
+            s.poll(Class::LoadPreferring),
+            Poll::Item(Next::Replicate(_))
+        ));
+        assert!(
+            matches!(s.poll(Class::LoadPreferring), Poll::Idle),
+            "replicate is still open"
+        );
+        drop(rep_tx);
+        assert!(matches!(s.poll(Class::LoadPreferring), Poll::Drained));
+    }
+
+    // --- C3: the INFO sink is written before the ack --------------------------
+
+    /// A real in-process sink recording what it was given.
+    #[derive(Default)]
+    struct RecordingSink {
+        writes: Mutex<Vec<(InfoKind, String)>>,
+        fail: bool,
+    }
+
+    impl crate::info_sink::InfoSink for RecordingSink {
+        fn write(&self, kind: InfoKind, info: &str) -> Result<(), String> {
+            if self.fail {
+                return Err("disk full".into());
+            }
+            self.writes.lock().unwrap().push((kind, info.to_string()));
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn sink(fail: bool) -> (Arc<RecordingSink>, InfoSinkHandle) {
+        let s = Arc::new(RecordingSink {
+            fail,
+            ..Default::default()
+        });
+        (s.clone(), InfoSinkHandle::from_sink("test-sink", s))
+    }
+
+    fn rec() -> RecordInfo {
+        RecordInfo {
+            data_source: "TEST".into(),
+            record_id: "1".into(),
+        }
+    }
+
+    #[test]
+    fn the_info_sink_write_precedes_the_ack() {
+        let (recorder, handle) = sink(false);
+        let action = finish_add(
+            0,
+            &handle,
+            true,
+            &rec(),
+            Ok(HandlerResult {
+                info: r#"{"AFFECTED_ENTITIES":[]}"#.into(),
+                kind: InfoKind::Add,
+            }),
+        );
+        // The Ack exists only because the write already happened.
+        assert_eq!(
+            *recorder.writes.lock().unwrap(),
+            [(InfoKind::Add, r#"{"AFFECTED_ENTITIES":[]}"#.to_string())]
+        );
+        match action {
+            Action::Ack(Some(info)) => assert_eq!(info, r#"{"AFFECTED_ENTITIES":[]}"#),
+            other => panic!("expected Ack(Some), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sink_failure_is_never_acknowledged() {
+        let (recorder, handle) = sink(true);
+        let action = finish_add(
+            0,
+            &handle,
+            true,
+            &rec(),
+            Ok(HandlerResult {
+                info: "{}".into(),
+                kind: InfoKind::Add,
+            }),
+        );
+        match action {
+            Action::Fatal(e) => assert!(e.contains("INFO sink write failed"), "{e}"),
+            other => panic!("a sink failure must be Fatal, never an Ack: {other:?}"),
+        }
+        assert!(recorder.writes.lock().unwrap().is_empty());
+    }
+
+    /// A handler returning the Delete kind routes its INFO to the sink as Delete.
+    #[test]
+    fn a_handler_result_kind_selects_the_sink_kind() {
+        let (recorder, handle) = sink(false);
+        let action = finish_add(
+            0,
+            &handle,
+            false,
+            &rec(),
+            Ok(HandlerResult {
+                info: r#"{"DELETED":1}"#.into(),
+                kind: InfoKind::Delete,
+            }),
+        );
+        assert!(matches!(action, Action::Ack(None)), "{action:?}");
+        assert_eq!(
+            *recorder.writes.lock().unwrap(),
+            [(InfoKind::Delete, r#"{"DELETED":1}"#.to_string())]
+        );
+    }
+
+    /// Engine errors keep their classification and never reach the sink.
+    #[test]
+    fn handler_errors_map_to_reject_or_fatal_without_touching_the_sink() {
+        let (recorder, handle) = sink(false);
+        let rejected = finish_add(0, &handle, true, &rec(), Err(SzError::bad_input("bad")));
+        assert!(
+            matches!(rejected, Action::RejectNoRequeue(_)),
+            "{rejected:?}"
+        );
+        let fatal = finish_add(
+            0,
+            &handle,
+            true,
+            &rec(),
+            Err(SzError::database_connection_lost("gone")),
+        );
+        assert!(matches!(fatal, Action::Fatal(_)), "{fatal:?}");
+        assert!(recorder.writes.lock().unwrap().is_empty());
     }
 }

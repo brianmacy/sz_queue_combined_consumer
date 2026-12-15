@@ -4,6 +4,22 @@ Sections headed `0.5.0 — …` ship in tag `v0.5.0` (2026-10-16); sections head
 
 ## Unreleased
 
+* **Library hooks for binaries that link the core (no change to the shipped
+  binaries).** (1) `RecordHandler` (`handler.rs`, `Config::handler`, default
+  `AddOnly` = `add_record`): what a load worker does with a record; the
+  result's `InfoKind` (Add / Delete) selects the INFO sink kind; transform,
+  stale-config retry, error classification and ack mapping are unchanged.
+  (2) A **replicate** work class (`replicate.rs`, `Config::set_replicate`):
+  `ReplicateSource` (one `sz-replicate-fetcher` thread, bounded channel
+  `replicate_pref + 2`, `settle` per job) + `ReplicateHandler`; `worker_class`
+  now splits redo, then replicate, then load; try orders load `L,R,P`, redo
+  `R,L,P`, replicate `P,L,R`. Absent (the default) = no thread, no channel;
+  queue mode only (file mode and redo% = 100 refuse it loudly). New counters
+  `REPLICATES_PROCESSED/FAILED`, `REPLICATE_BUSY_NS`. (3) `StatsSink` +
+  `Config::stats_sink` / `status_stdout`: every status tick is also delivered
+  as a `StatusSnapshot` (counts, rates, busy ns and worker counts per class);
+  `status_stdout = false` drops the `Combined stats:` stdout line. The INFO
+  sink write already precedes the ack; `finish_add` now carries tests for it.
 * **Redo hand-off no longer caps redo at ~50/s per process.** The redo fetcher
   retried a full worker channel every 100 ms; the channel holds only
   `redo_pref + 2` jobs (5 at 16 threads, 20% redo), so once the input was

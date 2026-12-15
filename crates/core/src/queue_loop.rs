@@ -301,7 +301,13 @@ where
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         t
     });
-    let mut status = StatusTicker::new(config.redo_percent, threads - redo_pref, redo_pref);
+    let mut status = StatusTicker::new(
+        config.redo_percent,
+        config.load_pref_workers(),
+        redo_pref,
+        config.replicate_pref_workers(),
+        stats::StatusOutput::from_config(config),
+    );
     let mut throughput = ThroughputTicker::default();
     let mut s = Session {
         transport,

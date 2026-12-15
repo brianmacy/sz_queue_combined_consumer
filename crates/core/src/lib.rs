@@ -28,6 +28,7 @@
 pub mod config;
 pub mod config_reload;
 pub mod file_loader;
+pub mod handler;
 pub mod info_sink;
 pub mod pool;
 pub mod pure_redoer;
@@ -35,6 +36,7 @@ pub mod queue_loop;
 pub mod queue_run;
 pub mod record;
 pub mod redo;
+pub mod replicate;
 pub mod runtime;
 pub mod senzing;
 pub mod stats;

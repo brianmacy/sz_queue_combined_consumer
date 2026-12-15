@@ -45,6 +45,15 @@ pub const DEFAULT_REDO_DRAIN_MAX_SECS: u64 = 0;
 /// sink's current output (`--info-sink-flush-secs`).
 pub const DEFAULT_INFO_SINK_FLUSH_SECS: u64 = 30;
 
+/// Default fetcher pause when the replicate source has no jobs (and between
+/// retries of a source error). A programmatic default: there is no CLI flag, the
+/// replicate class is installed by the binary that links the core.
+pub const DEFAULT_REPLICATE_SLEEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Default time a replicate source may fail continuously before the run is
+/// fatal (transient errors are retried within this window).
+pub const DEFAULT_REPLICATE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Flags and environment variables shared verbatim by every backend binary
 /// (file mode, redo share, worker pool, long-record, transform, info/trace).
 /// Each binary flattens this into its own clap `Args` next to its
@@ -231,6 +240,27 @@ pub struct Config {
     pub info_sink: crate::info_sink::InfoSinkHandle,
     /// Main-loop INFO sink flush cadence.
     pub info_sink_flush: std::time::Duration,
+    /// What a load worker does with a record. Default: `add_record`
+    /// ([`crate::handler::AddOnly`]). No CLI flag: set by a binary that links
+    /// the core.
+    pub handler: crate::handler::HandlerHandle,
+    /// The optional replicate work class (see [`crate::replicate`]). `None`
+    /// (the default) means no fetcher thread and no channel. Install it with
+    /// [`Config::set_replicate`], which validates the split.
+    pub replicate: Option<crate::replicate::ReplicateHandle>,
+    /// Share (%) of worker capacity preferring replicate, in `[0, 100]`; 0 =
+    /// absent. Honoured only together with `replicate`.
+    pub replicate_percent: u8,
+    /// Replicate fetcher pause when the source is empty / between retries.
+    pub replicate_sleep: std::time::Duration,
+    /// How long a replicate source may fail continuously before the run is fatal.
+    pub replicate_retry_window: std::time::Duration,
+    /// Receives every status tick as a structured snapshot (C4). `None` = no
+    /// hook.
+    pub stats_sink: Option<std::sync::Arc<dyn crate::stats::StatsSink>>,
+    /// Whether each status tick is also printed as the `Combined stats:` stdout
+    /// line (default `true`). A binary with a `stats_sink` may turn it off.
+    pub status_stdout: bool,
 }
 
 /// Reads and validates `SENZING_ENGINE_CONFIGURATION_JSON` from the environment.
@@ -320,6 +350,13 @@ impl Config {
             redo_drain_max: crate::redo::drain_cap(common.redo_drain_max_secs),
             info_sink,
             info_sink_flush: std::time::Duration::from_secs(common.info_sink_flush_secs),
+            handler: crate::handler::HandlerHandle::default(),
+            replicate: None,
+            replicate_percent: 0,
+            replicate_sleep: DEFAULT_REPLICATE_SLEEP,
+            replicate_retry_window: DEFAULT_REPLICATE_RETRY_WINDOW,
+            stats_sink: None,
+            status_stdout: true,
         })
     }
 
@@ -333,6 +370,88 @@ impl Config {
     pub fn redo_pref_workers(&self) -> usize {
         redo_preferring_count(self.threads, self.redo_percent)
     }
+
+    /// Whether a replicate work class is active: a handle AND a non-zero share.
+    pub fn replicate_enabled(&self) -> bool {
+        self.replicate.is_some() && self.replicate_percent > 0
+    }
+
+    /// Number of replicate-preferring workers; 0 unless
+    /// [`Self::replicate_enabled`].
+    pub fn replicate_pref_workers(&self) -> usize {
+        if self.replicate_enabled() {
+            replicate_preferring_count(self.threads, self.replicate_percent)
+        } else {
+            0
+        }
+    }
+
+    /// Number of load-preferring workers: everyone not preferring redo or
+    /// replicate.
+    pub fn load_pref_workers(&self) -> usize {
+        self.threads - self.redo_pref_workers() - self.replicate_pref_workers()
+    }
+
+    /// Installs the replicate work class with its share, validating the split
+    /// (see [`validate_replicate`]). On error the config is unchanged.
+    pub fn set_replicate(
+        &mut self,
+        handle: crate::replicate::ReplicateHandle,
+        percent: u8,
+    ) -> Result<(), String> {
+        validate_replicate(self.threads, self.redo_percent, percent)?;
+        self.replicate = Some(handle);
+        self.replicate_percent = percent;
+        Ok(())
+    }
+
+    /// Re-checks the replicate fields as they stand (they are public, so a run
+    /// path validates rather than trusts): a share without a handle, or a split
+    /// that leaves no load worker, is refused.
+    pub fn validate_replicate_fields(&self) -> Result<(), String> {
+        if self.replicate_percent > 0 && self.replicate.is_none() {
+            return Err(format!(
+                "replicate_percent is {} but no replicate handle is configured",
+                self.replicate_percent
+            ));
+        }
+        if self.replicate_enabled() {
+            validate_replicate(self.threads, self.redo_percent, self.replicate_percent)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates a replicate share against the pool: `percent` in `(0, 100)`
+/// (0 = no class, nothing to check), redo% < 100 (the pure redoer has no load
+/// channel and keeps its exact dispatch), and at least one worker left for load
+/// after the redo and replicate classes each take their clamped share.
+pub fn validate_replicate(threads: usize, redo_percent: u8, percent: u8) -> Result<(), String> {
+    if percent == 0 {
+        return Ok(());
+    }
+    if percent >= 100 {
+        return Err(format!(
+            "replicate percent must be within [0, 100), got {percent}"
+        ));
+    }
+    if redo_percent >= 100 {
+        return Err(
+            "a replicate class cannot be combined with redo% = 100 (the pure redoer \
+             has no load side and keeps its exact dispatch)"
+                .to_string(),
+        );
+    }
+    let redo_pref = redo_preferring_count(threads, redo_percent);
+    let replicate_pref = replicate_preferring_count(threads, percent);
+    if threads < 2 || redo_pref + replicate_pref >= threads {
+        return Err(format!(
+            "{threads} worker thread(s) cannot host redo ({redo_pref}), replicate \
+             ({replicate_pref}) and at least one load worker: raise the thread count \
+             or lower the shares"
+        ));
+    }
+    Ok(())
 }
 
 /// 0 < redo% < 100 requires at least 2 workers: one worker cannot host both
@@ -379,6 +498,18 @@ pub fn redo_preferring_count(threads: usize, redo_percent: u8) -> usize {
             raw.clamp(1, threads.saturating_sub(1))
         }
     }
+}
+
+/// Replicate-preferring workers for share `percent` of `threads`:
+/// `clamp(round(N x pct / 100), 1, N-1)` for `pct > 0`, else 0. Same rounding
+/// as [`redo_preferring_count`]; [`validate_replicate`] guarantees the redo and
+/// replicate counts together leave a load worker.
+pub fn replicate_preferring_count(threads: usize, replicate_percent: u8) -> usize {
+    if replicate_percent == 0 {
+        return 0;
+    }
+    let raw = ((threads as f64) * f64::from(replicate_percent) / 100.0).round() as usize;
+    raw.clamp(1, threads.saturating_sub(1).max(1))
 }
 
 #[cfg(test)]
@@ -624,5 +755,117 @@ mod tests {
         // N = 1 is valid at both endpoints.
         assert!(validate_split_threads(1, 0).is_ok());
         assert!(validate_split_threads(1, 100).is_ok());
+    }
+
+    // --- replicate class + hooks (defaults must not change existing binaries) --
+
+    struct NoopHandler;
+    impl crate::replicate::ReplicateHandler for NoopHandler {
+        fn replicate(
+            &self,
+            _: &dyn sz_rust_sdk::prelude::SzEngine,
+            _: &crate::replicate::ReplicateJob,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct EmptySource;
+    impl crate::replicate::ReplicateSource for EmptySource {
+        fn next_batch(&mut self, _: usize) -> Result<Vec<crate::replicate::ReplicateJob>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn replicate_handle() -> crate::replicate::ReplicateHandle {
+        crate::replicate::ReplicateHandle {
+            source: std::sync::Arc::new(|| Ok(Box::new(EmptySource))),
+            handler: std::sync::Arc::new(NoopHandler),
+        }
+    }
+
+    #[test]
+    fn hook_fields_default_to_todays_behaviour() {
+        let c = Config::from_common(&common(&[]), "{}".into()).unwrap();
+        assert!(c.replicate.is_none(), "no replicate class");
+        assert_eq!(c.replicate_percent, 0);
+        assert!(!c.replicate_enabled());
+        assert_eq!(c.replicate_pref_workers(), 0);
+        assert_eq!(c.load_pref_workers(), c.threads - c.redo_pref_workers());
+        assert!(c.stats_sink.is_none());
+        assert!(c.status_stdout, "the stdout status line stays on");
+        // Debug must keep working with the hooks installed (Config derives it).
+        let _ = format!("{c:?}");
+    }
+
+    #[test]
+    fn replicate_pref_count_rounds_and_clamps_like_redo() {
+        assert_eq!(replicate_preferring_count(10, 0), 0);
+        assert_eq!(replicate_preferring_count(10, 10), 1);
+        assert_eq!(replicate_preferring_count(12, 10), 1); // 1.2 -> 1
+        assert_eq!(replicate_preferring_count(12, 1), 1); // 0.12 -> 0 -> clamp to 1
+        assert_eq!(replicate_preferring_count(12, 50), 6);
+        assert_eq!(replicate_preferring_count(12, 99), 11); // clamp to N-1
+    }
+
+    #[test]
+    fn set_replicate_installs_the_class_and_sizes_the_split() {
+        let mut c = Config::from_common(
+            &common(&["--threads-per-process", "10", "--redo-percent", "20"]),
+            "{}".into(),
+        )
+        .unwrap();
+        c.set_replicate(replicate_handle(), 10).unwrap();
+        assert!(c.replicate_enabled());
+        assert_eq!(
+            (
+                c.redo_pref_workers(),
+                c.replicate_pref_workers(),
+                c.load_pref_workers()
+            ),
+            (2, 1, 7),
+            "the building block: 10 workers, 20% redo, 10% replicate"
+        );
+    }
+
+    #[test]
+    fn replicate_percent_zero_is_absent_even_with_a_handle() {
+        let mut c = Config::from_common(&common(&[]), "{}".into()).unwrap();
+        c.set_replicate(replicate_handle(), 0).unwrap();
+        assert!(!c.replicate_enabled());
+        assert_eq!(c.replicate_pref_workers(), 0);
+        assert!(c.validate_replicate_fields().is_ok());
+    }
+
+    #[test]
+    fn replicate_splits_that_starve_load_or_redo_are_refused() {
+        // 100% replicate / replicate beside the pure redoer.
+        assert!(validate_replicate(10, 0, 100).is_err());
+        assert!(validate_replicate(10, 100, 10).is_err());
+        // 2 workers cannot host redo + replicate + load.
+        assert!(validate_replicate(2, 20, 10).is_err());
+        assert!(validate_replicate(2, 0, 10).is_ok(), "load + replicate");
+        assert!(validate_replicate(1, 0, 10).is_err());
+        // 3 workers: 1 redo + 1 replicate + 1 load.
+        assert!(validate_replicate(3, 20, 10).is_ok());
+        // The shares themselves would take every worker.
+        assert!(validate_replicate(10, 50, 50).is_err());
+        assert!(validate_replicate(10, 50, 40).is_ok());
+        // A refused install leaves the config untouched.
+        let mut c = Config::from_common(
+            &common(&["--threads-per-process", "2", "--redo-percent", "50"]),
+            "{}".into(),
+        )
+        .unwrap();
+        assert!(c.set_replicate(replicate_handle(), 10).is_err());
+        assert!(c.replicate.is_none() && c.replicate_percent == 0);
+    }
+
+    #[test]
+    fn a_replicate_share_without_a_handle_is_refused() {
+        let mut c = Config::from_common(&common(&[]), "{}".into()).unwrap();
+        c.replicate_percent = 10;
+        let err = c.validate_replicate_fields().unwrap_err();
+        assert!(err.contains("no replicate handle"), "{err}");
     }
 }

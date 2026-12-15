@@ -18,9 +18,10 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::config::Config;
 use crate::redo::fetcher_loop;
+use crate::replicate::{FetcherPolicy, ReplicateJob, Settled};
 use crate::worker::{
-    LoadItem, LoadSide, Outcome, RedoInFlight, RedoJob, RedoSide, WorkerCtx, add_record_flags,
-    redo_flags, worker_class, worker_loop,
+    LoadItem, LoadSide, Outcome, RedoInFlight, RedoJob, RedoSide, ReplicateSide, WorkerCtx,
+    add_record_flags, redo_flags, worker_class, worker_loop,
 };
 
 /// Poll cadence of the bounded final join.
@@ -49,6 +50,8 @@ pub struct EnginePool {
 pub struct EngineThreads {
     workers: Vec<JoinHandle<()>>,
     fetcher: Option<JoinHandle<()>>,
+    /// The replicate fetcher (only when a replicate class is configured).
+    replicate_fetcher: Option<JoinHandle<()>>,
 }
 
 impl EngineThreads {
@@ -61,6 +64,7 @@ impl EngineThreads {
         let mut handles = self.workers;
         handles.extend(extra);
         handles.extend(self.fetcher);
+        handles.extend(self.replicate_fetcher);
         let all_joined = wait_until_finished(&handles, deadline).await;
         if all_joined {
             for handle in handles {
@@ -86,12 +90,70 @@ async fn wait_until_finished(handles: &[JoinHandle<()>], deadline: Instant) -> b
     handles.iter().all(|h| h.is_finished())
 }
 
-/// Spawns the redo fetcher (only when redo% > 0) and the `threads` engine
-/// workers wired to fresh bridge channels. At redo% = 0 the process issues
-/// ZERO redo-related calls: no channel, no fetcher (design §3).
+/// The replicate class's wiring, present only when a replicate class is
+/// configured: the workers' side plus the fetcher thread.
+pub struct ReplicateWiring {
+    pub side: ReplicateSide,
+    pub fetcher: JoinHandle<()>,
+}
+
+/// Spawns the replicate fetcher and builds the workers' [`ReplicateSide`]
+/// (channel capacity `replicate_pref + 2`, the redo fetcher's shape). Returns
+/// `None`, creating NO thread and NO channel, unless `config` has an active
+/// replicate class (handle present and `replicate_percent > 0`).
+pub fn spawn_replicate_side(
+    config: &Config,
+    result_tx: Option<mpsc::Sender<Outcome>>,
+    shutdown_notify: Option<Arc<Notify>>,
+) -> Result<Option<ReplicateWiring>> {
+    config
+        .validate_replicate_fields()
+        .map_err(anyhow::Error::msg)?;
+    let (true, Some(handle)) = (config.replicate_enabled(), config.replicate.clone()) else {
+        return Ok(None);
+    };
+    let capacity = config.replicate_pref_workers() + 2;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ReplicateJob>(capacity);
+    let (settle_tx, settle_rx) = std::sync::mpsc::channel::<Settled>();
+    let policy = FetcherPolicy {
+        max_batch: capacity,
+        sleep: config.replicate_sleep,
+        retry_window: config.replicate_retry_window,
+        settle_grace: crate::replicate::SETTLE_GRACE,
+    };
+    let side = ReplicateSide {
+        rx: Arc::new(Mutex::new(rx)),
+        settle_tx,
+        handler: handle.handler.clone(),
+    };
+    let fetcher = std::thread::Builder::new()
+        .name("sz-replicate-fetcher".to_string())
+        .spawn(move || {
+            crate::replicate::fetcher_loop(
+                &handle,
+                tx,
+                settle_rx,
+                policy,
+                result_tx,
+                shutdown_notify,
+            )
+        })
+        .context("failed to spawn replicate fetcher thread")?;
+    Ok(Some(ReplicateWiring { side, fetcher }))
+}
+
+/// Spawns the redo fetcher (only when redo% > 0), the replicate fetcher (only
+/// with a replicate class) and the `threads` engine workers wired to fresh
+/// bridge channels. At redo% = 0 the process issues ZERO redo-related calls:
+/// no channel, no fetcher (design §3); with no replicate class likewise.
 pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnv>) -> Result<EnginePool> {
+    // Before any thread exists, so a bad split leaves nothing running.
+    config
+        .validate_replicate_fields()
+        .map_err(anyhow::Error::msg)?;
     let threads = config.threads;
     let redo_pref = config.redo_pref_workers();
+    let replicate_pref = config.replicate_pref_workers();
 
     // --- Bridge channels -----------------------------------------------------
     let (work_tx, work_rx) = mpsc::channel::<LoadItem>(threads);
@@ -137,10 +199,20 @@ pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnv>) -> Result<EnginePool
         (None, None)
     };
 
+    // --- Replicate side (only with a replicate class) ------------------------
+    let (replicate_side, replicate_fetcher) = match spawn_replicate_side(
+        config,
+        Some(result_tx.clone()),
+        Some(shutdown_notify.clone()),
+    )? {
+        Some(w) => (Some(w.side), Some(w.fetcher)),
+        None => (None, None),
+    };
+
     // --- Spawn engine worker threads -----------------------------------------
     let mut workers = Vec::with_capacity(threads + 1);
     for worker_id in 0..threads {
-        let class = worker_class(worker_id, redo_pref);
+        let class = worker_class(worker_id, redo_pref, replicate_pref);
         let ctx = WorkerCtx {
             worker_id,
             class,
@@ -152,10 +224,12 @@ pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnv>) -> Result<EnginePool
                 shutdown_notify: shutdown_notify.clone(),
             }),
             redo: redo_side.clone(),
+            replicate: replicate_side.clone(),
             add_flags,
             redo_flags: rflags,
             want_info,
             transform: config.transform.clone(),
+            handler: config.handler.clone(),
             info_sink: config.info_sink.clone(),
             redo_stats_interval: config.redo_stats_interval,
         };
@@ -168,6 +242,7 @@ pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnv>) -> Result<EnginePool
     // Drop our extra clones so the channels close once their users exit.
     drop(result_tx);
     drop(redo_side);
+    drop(replicate_side);
 
     Ok(EnginePool {
         work_tx,
@@ -175,7 +250,11 @@ pub fn spawn_engine_pool(config: &Config, env: &Arc<SzEnv>) -> Result<EnginePool
         started,
         shutdown_notify,
         redo_in_flight,
-        threads: EngineThreads { workers, fetcher },
+        threads: EngineThreads {
+            workers,
+            fetcher,
+            replicate_fetcher,
+        },
     })
 }
 
@@ -208,6 +287,7 @@ mod tests {
         let threads = EngineThreads {
             workers: vec![w],
             fetcher: Some(f),
+            replicate_fetcher: None,
         };
         // Release everything shortly after the join starts waiting.
         let releaser = std::thread::spawn(move || {
@@ -229,6 +309,7 @@ mod tests {
         let threads = EngineThreads {
             workers: vec![std::thread::spawn(|| {}), stuck],
             fetcher: None,
+            replicate_fetcher: None,
         };
         let start = Instant::now();
         let deadline = start + Duration::from_millis(150);
@@ -249,6 +330,7 @@ mod tests {
         let threads = EngineThreads {
             workers: vec![std::thread::spawn(|| {})],
             fetcher: Some(std::thread::spawn(|| {})),
+            replicate_fetcher: None,
         };
         let deadline = Instant::now() + Duration::from_millis(80);
         assert!(!rt().block_on(threads.join_bounded(deadline, Some(stuck))));
@@ -259,6 +341,7 @@ mod tests {
         let threads = EngineThreads {
             workers: vec![],
             fetcher: Some(stuck),
+            replicate_fetcher: None,
         };
         let deadline = Instant::now() + Duration::from_millis(80);
         assert!(!rt().block_on(threads.join_bounded(deadline, None)));
@@ -275,7 +358,75 @@ mod tests {
         let threads = EngineThreads {
             workers: vec![h],
             fetcher: None,
+            replicate_fetcher: None,
         };
         assert!(rt().block_on(threads.join_bounded(Instant::now(), None)));
+    }
+
+    struct NoopHandler;
+    impl crate::replicate::ReplicateHandler for NoopHandler {
+        fn replicate(
+            &self,
+            _: &dyn sz_rust_sdk::prelude::SzEngine,
+            _: &ReplicateJob,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct EmptySource;
+    impl crate::replicate::ReplicateSource for EmptySource {
+        fn next_batch(&mut self, _: usize) -> Result<Vec<ReplicateJob>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn base_config() -> Config {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            common: crate::config::CommonArgs,
+        }
+        let common = Cli::parse_from(["bin", "--threads-per-process", "10"]).common;
+        Config::from_common(&common, "{}".into()).expect("valid config")
+    }
+
+    fn handle() -> crate::replicate::ReplicateHandle {
+        crate::replicate::ReplicateHandle {
+            source: Arc::new(|| Ok(Box::new(EmptySource))),
+            handler: Arc::new(NoopHandler),
+        }
+    }
+
+    /// replicate_percent = 0 (or no handle) spawns nothing: no thread, no channel.
+    #[test]
+    fn replicate_percent_zero_spawns_nothing() {
+        let c = base_config();
+        assert!(spawn_replicate_side(&c, None, None).unwrap().is_none());
+        // A handle with a zero share is "absent" too.
+        let mut c = base_config();
+        c.replicate = Some(handle());
+        assert!(spawn_replicate_side(&c, None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_replicate_class_spawns_one_named_fetcher() {
+        let mut c = base_config();
+        c.set_replicate(handle(), 10).unwrap();
+        let w = spawn_replicate_side(&c, None, None)
+            .unwrap()
+            .expect("an active replicate class spawns");
+        assert_eq!(w.fetcher.thread().name(), Some("sz-replicate-fetcher"));
+        assert!(!w.fetcher.is_finished(), "it idles on its empty source");
+        // The idle fetcher ends with the process: stopping it needs the global
+        // RUNNING flag, which other tests in this binary depend on.
+    }
+
+    #[test]
+    fn a_share_without_a_handle_fails_before_any_thread_exists() {
+        let mut c = base_config();
+        c.replicate_percent = 10;
+        assert!(spawn_replicate_side(&c, None, None).is_err());
     }
 }

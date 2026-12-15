@@ -134,21 +134,34 @@ pub struct StatusTicker {
     redo_percent: u8,
     load_pref: usize,
     redo_pref: usize,
+    replicate_pref: usize,
+    output: StatusOutput,
     last_status_at: Instant,
     prev_adds: usize,
     prev_redos: usize,
+    prev_replicates: usize,
 }
 
 impl StatusTicker {
-    /// Starts the rate window now.
-    pub fn new(redo_percent: u8, load_pref: usize, redo_pref: usize) -> Self {
+    /// Starts the rate window now. `replicate_pref` is 0 unless a replicate
+    /// work class is configured; `output` says where each status goes.
+    pub fn new(
+        redo_percent: u8,
+        load_pref: usize,
+        redo_pref: usize,
+        replicate_pref: usize,
+        output: StatusOutput,
+    ) -> Self {
         Self {
             redo_percent,
             load_pref,
             redo_pref,
+            replicate_pref,
+            output,
             last_status_at: Instant::now(),
             prev_adds: 0,
             prev_redos: 0,
+            prev_replicates: 0,
         }
     }
 
@@ -167,18 +180,26 @@ impl StatusTicker {
             .max(0.001);
         let adds = ADDS_PROCESSED.load(Ordering::Relaxed);
         let redos = REDOS_PROCESSED.load(Ordering::Relaxed);
-        emit_status_line(&StatusLine {
-            redo_percent: self.redo_percent,
-            load_pref: self.load_pref,
-            redo_pref: self.redo_pref,
-            adds,
-            adds_rate: (adds - self.prev_adds) as f64 / dt,
-            redos,
-            redos_rate: (redos - self.prev_redos) as f64 / dt,
-            mq_depth,
-        });
+        let replicates = REPLICATES_PROCESSED.load(Ordering::Relaxed);
+        report_status(
+            &self.output,
+            &StatusLine {
+                redo_percent: self.redo_percent,
+                load_pref: self.load_pref,
+                redo_pref: self.redo_pref,
+                replicate_pref: self.replicate_pref,
+                adds,
+                adds_rate: (adds - self.prev_adds) as f64 / dt,
+                redos,
+                redos_rate: (redos - self.prev_redos) as f64 / dt,
+                replicates,
+                replicates_rate: replicates.saturating_sub(self.prev_replicates) as f64 / dt,
+                mq_depth,
+            },
+        );
         self.prev_adds = adds;
         self.prev_redos = redos;
+        self.prev_replicates = replicates;
         self.last_status_at = now;
     }
 }
@@ -254,6 +275,13 @@ pub static REDO_EMPTY_PROBES: AtomicU64 = AtomicU64::new(0);
 pub static LOAD_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 pub static REDO_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Replicate-class counters (absent unless a replicate work class is
+/// configured): jobs whose handler returned `Ok` / `Err`, and the cumulative
+/// wall-clock nanoseconds workers spent inside the replicate handler.
+pub static REPLICATES_PROCESSED: AtomicUsize = AtomicUsize::new(0);
+pub static REPLICATES_FAILED: AtomicUsize = AtomicUsize::new(0);
+pub static REPLICATE_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 
 /// Process start time (first call wins; call once early in `main`).
@@ -272,31 +300,157 @@ pub struct StatusLine {
     pub redo_percent: u8,
     pub load_pref: usize,
     pub redo_pref: usize,
+    /// Replicate-preferring workers; 0 when no replicate class is configured
+    /// (the stdout line then carries no replicate fields at all).
+    pub replicate_pref: usize,
     pub adds: usize,
     pub adds_rate: f64,
     pub redos: usize,
     pub redos_rate: f64,
+    pub replicates: usize,
+    pub replicates_rate: f64,
     /// Latest passive-declare depth; `None` when unknown (or at redo% = 100,
     /// where no AMQP connection exists and the field is omitted).
     pub mq_depth: Option<u32>,
 }
 
-/// Emits the machine-parseable `Combined stats: {...}` line.
+/// Everything one status tick knows: the [`StatusLine`] inputs plus the
+/// process-global counters read at the same instant. This is what a
+/// [`StatsSink`] receives and what the stdout line is rendered from, so the two
+/// can never disagree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusSnapshot {
+    /// Derived mode string (`load_only`, `redo_only`, `mixed`, `redo_drain`).
+    pub mode: &'static str,
+    pub redo_percent: u8,
+    /// Worker counts per preference class.
+    pub load_pref: usize,
+    pub redo_pref: usize,
+    pub replicate_pref: usize,
+    pub adds: usize,
+    pub adds_rate: f64,
+    pub adds_rejected: usize,
+    pub redos: usize,
+    pub redos_rate: f64,
+    pub redos_dropped: usize,
+    pub replicates: usize,
+    pub replicates_rate: f64,
+    pub replicates_failed: usize,
+    pub errors: usize,
+    pub mq_depth: Option<u32>,
+    /// Cumulative wall-clock nanoseconds workers spent in each class's engine
+    /// work.
+    pub load_busy_ns: u64,
+    pub redo_busy_ns: u64,
+    pub replicate_busy_ns: u64,
+}
+
+impl StatusLine {
+    /// Reads the global counters and pairs them with this line's inputs.
+    pub fn snapshot(&self) -> StatusSnapshot {
+        StatusSnapshot {
+            mode: mode(self),
+            redo_percent: self.redo_percent,
+            load_pref: self.load_pref,
+            redo_pref: self.redo_pref,
+            replicate_pref: self.replicate_pref,
+            adds: self.adds,
+            adds_rate: self.adds_rate,
+            adds_rejected: ADDS_REJECTED.load(Ordering::Relaxed),
+            redos: self.redos,
+            redos_rate: self.redos_rate,
+            redos_dropped: REDOS_DROPPED.load(Ordering::Relaxed),
+            replicates: self.replicates,
+            replicates_rate: self.replicates_rate,
+            replicates_failed: REPLICATES_FAILED.load(Ordering::Relaxed),
+            errors: ERRORS.load(Ordering::Relaxed),
+            mq_depth: self.mq_depth,
+            load_busy_ns: LOAD_BUSY_NS.load(Ordering::Relaxed),
+            redo_busy_ns: REDO_BUSY_NS.load(Ordering::Relaxed),
+            replicate_busy_ns: REPLICATE_BUSY_NS.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Receives every status tick as a structured [`StatusSnapshot`], on the same
+/// cadence and from the same call sites as the stdout `Combined stats:` line
+/// (queue loop, file loader, pure redoer). It runs on the monitor thread /
+/// async task that emits the status, so it must return promptly and must not
+/// block: a slow sink delays the monitor, not the workers.
+///
+/// `Debug` is a supertrait only because `Config` derives `Debug`.
+pub trait StatsSink: Send + Sync + std::fmt::Debug {
+    /// One status tick.
+    fn status(&self, s: &StatusSnapshot);
+}
+
+/// Where a status tick goes: the optional [`StatsSink`] and the stdout switch.
+/// The default (no sink, stdout on) is today's behaviour exactly.
+#[derive(Clone, Debug)]
+pub struct StatusOutput {
+    pub sink: Option<Arc<dyn StatsSink>>,
+    pub stdout: bool,
+}
+
+impl Default for StatusOutput {
+    fn default() -> Self {
+        Self {
+            sink: None,
+            stdout: true,
+        }
+    }
+}
+
+impl StatusOutput {
+    /// The output selected by `config` (`stats_sink`, `status_stdout`).
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            sink: config.stats_sink.clone(),
+            stdout: config.status_stdout,
+        }
+    }
+}
+
+/// Delivers one status tick: to the sink (if any) and, when `output.stdout`,
+/// as the `Combined stats:` line on stdout.
+pub fn report_status(output: &StatusOutput, line: &StatusLine) {
+    report_status_to(output, line, &mut std::io::stdout().lock());
+}
+
+/// [`report_status`] with the stdout writer injected.
+pub fn report_status_to(output: &StatusOutput, line: &StatusLine, out: &mut impl std::io::Write) {
+    let snapshot = line.snapshot();
+    if let Some(sink) = &output.sink {
+        sink.status(&snapshot);
+    }
+    if output.stdout {
+        // A broken stdout is not worth failing the monitor over (println!
+        // would panic on it; this drops the line instead).
+        let _ = writeln!(out, "Combined stats: {}", status_json(&snapshot));
+    }
+}
+
+/// Emits the machine-parseable `Combined stats: {...}` line to stdout (the
+/// pre-hook entry point; equivalent to [`report_status`] with the default
+/// output).
+pub fn emit_status_line(s: &StatusLine) {
+    report_status(&StatusOutput::default(), s);
+}
+
+/// The JSON object of the `Combined stats:` line.
 ///
 /// Endpoint consistency (design §7): at redo% = 0 the redo fields are omitted
 /// (no redo work happens there, design §3); at redo% = 100 the add/MQ fields are omitted (no
-/// AMQP connection exists). The prefix `Combined stats:` is distinct from
-/// `Engine stats:` so harness parsers can split driver-level from engine-level
-/// metrics.
-pub fn emit_status_line(s: &StatusLine) {
+/// AMQP connection exists). Replicate fields appear only when a replicate
+/// class exists, so a binary without one prints the exact same line as before.
+/// The prefix `Combined stats:` is distinct from `Engine stats:` so harness
+/// parsers can split driver-level from engine-level metrics.
+fn status_json(s: &StatusSnapshot) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     if s.redo_percent < 100 {
         obj.insert("adds".into(), s.adds.into());
         obj.insert("adds_rate".into(), round1(s.adds_rate).into());
-        obj.insert(
-            "adds_rejected".into(),
-            ADDS_REJECTED.load(Ordering::Relaxed).into(),
-        );
+        obj.insert("adds_rejected".into(), s.adds_rejected.into());
         if let Some(depth) = s.mq_depth {
             obj.insert("mq_depth".into(), depth.into());
         }
@@ -304,30 +458,30 @@ pub fn emit_status_line(s: &StatusLine) {
     if s.redo_percent > 0 {
         obj.insert("redos".into(), s.redos.into());
         obj.insert("redos_rate".into(), round1(s.redos_rate).into());
-        obj.insert(
-            "redos_dropped".into(),
-            REDOS_DROPPED.load(Ordering::Relaxed).into(),
-        );
+        obj.insert("redos_dropped".into(), s.redos_dropped.into());
     }
-    obj.insert("errors".into(), ERRORS.load(Ordering::Relaxed).into());
+    if s.replicate_pref > 0 {
+        obj.insert("replicates".into(), s.replicates.into());
+        obj.insert("replicates_rate".into(), round1(s.replicates_rate).into());
+        obj.insert("replicates_failed".into(), s.replicates_failed.into());
+    }
+    obj.insert("errors".into(), s.errors.into());
 
-    let load_ns = LOAD_BUSY_NS.load(Ordering::Relaxed);
-    let redo_ns = REDO_BUSY_NS.load(Ordering::Relaxed);
-    if load_ns + redo_ns > 0 {
-        let share = redo_ns as f64 / (load_ns + redo_ns) as f64;
+    if s.load_busy_ns + s.redo_busy_ns > 0 {
+        let share = s.redo_busy_ns as f64 / (s.load_busy_ns + s.redo_busy_ns) as f64;
         obj.insert(
             "redo_share_effective".into(),
             ((share * 1000.0).round() / 1000.0).into(),
         );
     }
 
-    obj.insert("mode".into(), mode(s).into());
-    obj.insert(
-        "threads".into(),
-        serde_json::json!({ "load_pref": s.load_pref, "redo_pref": s.redo_pref }),
-    );
-
-    println!("Combined stats: {}", serde_json::Value::Object(obj));
+    obj.insert("mode".into(), s.mode.into());
+    let mut threads = serde_json::json!({ "load_pref": s.load_pref, "redo_pref": s.redo_pref });
+    if s.replicate_pref > 0 {
+        threads["replicate_pref"] = s.replicate_pref.into();
+    }
+    obj.insert("threads".into(), threads);
+    serde_json::Value::Object(obj)
 }
 
 fn round1(v: f64) -> f64 {
@@ -370,7 +524,7 @@ mod tests {
 
     #[test]
     fn status_ticker_advances_its_rate_window_per_payload() {
-        let mut t = StatusTicker::new(20, 10, 2);
+        let mut t = StatusTicker::new(20, 10, 2, 0, StatusOutput::default());
         let first = t.last_status_at;
         std::thread::sleep(std::time::Duration::from_millis(2));
         t.on_payload(&StatsPayload { engine_stats: None }, Some(3));
@@ -395,10 +549,13 @@ mod tests {
             redo_percent: 20,
             load_pref: 10,
             redo_pref: 2,
+            replicate_pref: 0,
             adds: 0,
             adds_rate: 0.0,
             redos: 0,
             redos_rate: 0.0,
+            replicates: 0,
+            replicates_rate: 0.0,
             mq_depth: Some(5),
         };
         assert_eq!(mode(&s), "mixed");
@@ -408,5 +565,91 @@ mod tests {
         assert_eq!(mode(&s), "load_only");
         s.redo_percent = 100;
         assert_eq!(mode(&s), "redo_only");
+    }
+
+    // --- C4: stats hook + stdout switch -----------------------------------------
+
+    #[derive(Debug, Default)]
+    struct Collect(std::sync::Mutex<Vec<StatusSnapshot>>);
+
+    impl StatsSink for Collect {
+        fn status(&self, s: &StatusSnapshot) {
+            self.0.lock().unwrap().push(s.clone());
+        }
+    }
+
+    fn line(replicate_pref: usize) -> StatusLine {
+        StatusLine {
+            redo_percent: 20,
+            load_pref: 7,
+            redo_pref: 2,
+            replicate_pref,
+            adds: 100,
+            adds_rate: 12.34,
+            redos: 10,
+            redos_rate: 1.0,
+            replicates: 5,
+            replicates_rate: 0.5,
+            mq_depth: Some(3),
+        }
+    }
+
+    #[test]
+    fn the_stats_sink_receives_each_snapshot() {
+        let sink = Arc::new(Collect::default());
+        let out = StatusOutput {
+            sink: Some(sink.clone()),
+            stdout: false,
+        };
+        let mut stdout = Vec::new();
+        report_status_to(&out, &line(1), &mut stdout);
+        report_status_to(&out, &line(1), &mut stdout);
+        let got = sink.0.lock().unwrap();
+        assert_eq!(got.len(), 2, "one snapshot per tick");
+        let s = &got[0];
+        assert_eq!((s.load_pref, s.redo_pref, s.replicate_pref), (7, 2, 1));
+        assert_eq!((s.adds, s.redos, s.replicates), (100, 10, 5));
+        assert_eq!(s.mq_depth, Some(3));
+        assert_eq!(s.mode, "mixed");
+        assert!(stdout.is_empty(), "status_stdout = false prints nothing");
+    }
+
+    #[test]
+    fn stdout_stays_on_by_default_and_with_a_sink() {
+        let mut stdout = Vec::new();
+        report_status_to(&StatusOutput::default(), &line(0), &mut stdout);
+        let text = String::from_utf8(stdout).unwrap();
+        assert!(text.starts_with("Combined stats: {"), "{text}");
+        let sink = Arc::new(Collect::default());
+        let out = StatusOutput {
+            sink: Some(sink.clone()),
+            stdout: true,
+        };
+        let mut stdout = Vec::new();
+        report_status_to(&out, &line(0), &mut stdout);
+        assert!(!stdout.is_empty(), "sink does not silence stdout by itself");
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
+    }
+
+    /// With no replicate class the line has no replicate fields at all: the
+    /// output of an existing binary is byte-for-byte the pre-hook shape.
+    #[test]
+    fn the_stdout_line_has_replicate_fields_only_with_a_replicate_class() {
+        let without = status_json(&line(0).snapshot()).to_string();
+        assert!(!without.contains("replicate"), "{without}");
+        let with = status_json(&line(1).snapshot());
+        assert_eq!(with["replicates"], 5);
+        assert_eq!(with["replicates_rate"], 0.5);
+        assert_eq!(with["threads"]["replicate_pref"], 1);
+        assert_eq!(with["threads"]["load_pref"], 7);
+    }
+
+    #[test]
+    fn the_snapshot_carries_per_class_busy_time() {
+        LOAD_BUSY_NS.fetch_add(3, Ordering::Relaxed);
+        REDO_BUSY_NS.fetch_add(2, Ordering::Relaxed);
+        REPLICATE_BUSY_NS.fetch_add(1, Ordering::Relaxed);
+        let s = line(1).snapshot();
+        assert!(s.load_busy_ns >= 3 && s.redo_busy_ns >= 2 && s.replicate_busy_ns >= 1);
     }
 }

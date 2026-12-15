@@ -1774,3 +1774,165 @@ fn e2e_redo_fetcher_reprobes_while_redo_is_in_flight() {
     let (code, log) = sigterm(&mut child, &out);
     assert_eq!(code, Some(0), "{log}");
 }
+
+// --- Record handler hook (C1) + INFO-before-ack (C3), real engine, real worker ----
+
+/// A real in-process INFO sink recording what the worker wrote to it.
+#[derive(Default)]
+struct RecordingSink {
+    writes: std::sync::Mutex<Vec<(sz_combined_consumer_core::info_sink::InfoKind, String)>>,
+}
+
+impl sz_combined_consumer_core::info_sink::InfoSink for RecordingSink {
+    fn write(
+        &self,
+        kind: sz_combined_consumer_core::info_sink::InfoKind,
+        info: &str,
+    ) -> Result<(), String> {
+        self.writes.lock().unwrap().push((kind, info.to_string()));
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A handler that deletes the record instead of adding it.
+struct DeleteHandler;
+
+impl sz_combined_consumer_core::handler::RecordHandler for DeleteHandler {
+    fn handle(
+        &self,
+        engine: &dyn SzEngine,
+        _body: &str,
+        rec: &sz_combined_consumer_core::record::RecordInfo,
+        flags: Option<SzFlags>,
+    ) -> Result<sz_combined_consumer_core::handler::HandlerResult, SzError> {
+        engine
+            .delete_record(&rec.data_source, &rec.record_id, flags)
+            .map(|info| sz_combined_consumer_core::handler::HandlerResult {
+                info,
+                kind: sz_combined_consumer_core::info_sink::InfoKind::Delete,
+            })
+    }
+}
+
+/// Runs ONE real load worker (`worker_loop`, the production dispatch) over
+/// `bodies` with `handler` and a recording sink; returns the outcomes in order
+/// and what the sink saw.
+fn run_load_worker(
+    repo: &Repo,
+    handler: sz_combined_consumer_core::handler::HandlerHandle,
+    bodies: &[String],
+) -> (
+    Vec<sz_combined_consumer_core::worker::Outcome>,
+    Vec<(sz_combined_consumer_core::info_sink::InfoKind, String)>,
+) {
+    use sz_combined_consumer_core::worker::{
+        Class, LoadItem, LoadSide, WorkerCtx, add_record_flags, worker_loop,
+    };
+    let sink = Arc::new(RecordingSink::default());
+    let (work_tx, work_rx) = tokio::sync::mpsc::channel::<LoadItem>(bodies.len().max(1));
+    let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(bodies.len().max(1) * 2);
+    for (tag, body) in bodies.iter().enumerate() {
+        let v: Value = serde_json::from_str(body).unwrap();
+        work_tx
+            .try_send(LoadItem {
+                delivery_tag: tag as u64 + 1,
+                body: body.clone().into_bytes(),
+                info: sz_combined_consumer_core::record::RecordInfo {
+                    data_source: v["DATA_SOURCE"].as_str().unwrap().into(),
+                    record_id: v["RECORD_ID"].as_str().unwrap().into(),
+                },
+            })
+            .expect("work channel has room");
+    }
+    drop(work_tx); // end of stream: the worker exits after draining
+    let ctx = WorkerCtx {
+        worker_id: 0,
+        class: Class::LoadPreferring,
+        env: repo.env.clone(),
+        load: Some(LoadSide {
+            work_rx: Arc::new(std::sync::Mutex::new(work_rx)),
+            result_tx,
+            started: Arc::default(),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        }),
+        redo: None,
+        replicate: None,
+        add_flags: add_record_flags(true),
+        redo_flags: None,
+        want_info: true,
+        transform: Default::default(),
+        handler,
+        info_sink: sz_combined_consumer_core::info_sink::InfoSinkHandle::from_sink(
+            "recording",
+            sink.clone(),
+        ),
+        redo_stats_interval: 1000,
+    };
+    std::thread::spawn(move || worker_loop(ctx))
+        .join()
+        .expect("worker panicked");
+    let mut outcomes = Vec::new();
+    while let Ok(o) = result_rx.try_recv() {
+        outcomes.push(o);
+    }
+    let writes = sink.writes.lock().unwrap().clone();
+    (outcomes, writes)
+}
+
+/// The default handler is `add_record` (the pre-hook behaviour): the record
+/// lands, the INFO is an Add INFO written to the sink, and the delivery is
+/// acked with that INFO. A custom handler returning the Delete kind removes
+/// the record, and its INFO reaches the sink as Delete.
+#[test]
+fn e2e_record_handler_default_adds_and_custom_deletes() {
+    use sz_combined_consumer_core::info_sink::InfoKind;
+    use sz_combined_consumer_core::worker::Action;
+    let Some(repo) = repo() else { return };
+    let bodies = records("HNDL", 2);
+    let engine = repo.env.get_engine().expect("engine");
+    let present = |id: &str| engine.get_record("TEST", id, None).is_ok();
+
+    // Default handler: add.
+    let (outcomes, writes) = run_load_worker(repo, Default::default(), &bodies);
+    assert_eq!(outcomes.len(), 2, "one outcome per record");
+    for o in &outcomes {
+        match &o.action {
+            Action::Ack(Some(info)) => {
+                let v: Value = serde_json::from_str(info).expect("INFO is JSON");
+                assert!(v["AFFECTED_ENTITIES"].is_array(), "{info}");
+            }
+            other => panic!("default handler must Ack with INFO, got {other:?}"),
+        }
+    }
+    assert_eq!(writes.len(), 2, "every add INFO reached the sink");
+    assert!(writes.iter().all(|(k, _)| *k == InfoKind::Add));
+    assert!(present("HNDL_0") && present("HNDL_1"), "records were added");
+
+    // Custom handler: delete.
+    let (outcomes, writes) = run_load_worker(repo, handler_of(DeleteHandler), &bodies);
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| matches!(o.action, Action::Ack(Some(_)))),
+        "{:?}",
+        outcomes.iter().map(|o| &o.action).collect::<Vec<_>>()
+    );
+    assert_eq!(writes.len(), 2);
+    assert!(
+        writes.iter().all(|(k, _)| *k == InfoKind::Delete),
+        "the handler's kind selects the sink kind"
+    );
+    assert!(!present("HNDL_0") && !present("HNDL_1"), "records deleted");
+}
+
+fn handler_of(
+    h: impl sz_combined_consumer_core::handler::RecordHandler + 'static,
+) -> sz_combined_consumer_core::handler::HandlerHandle {
+    sz_combined_consumer_core::handler::HandlerHandle(Arc::new(h))
+}

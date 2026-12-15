@@ -209,7 +209,10 @@ fn reject_line(sink: &Arc<Mutex<RejectSink>>, line_no: u64, body: &[u8]) {
 /// workers, a redo side iff redo% > 0.
 pub fn worker_plan(threads: usize, redo_percent: u8) -> (Vec<Class>, bool) {
     let redo_pref = redo_preferring_count(threads, redo_percent);
-    let classes = (0..threads).map(|id| worker_class(id, redo_pref)).collect();
+    // File mode has no replicate class (see `run`): `replicate_pref` is 0.
+    let classes = (0..threads)
+        .map(|id| worker_class(id, redo_pref, 0))
+        .collect();
     (classes, redo_percent > 0)
 }
 
@@ -310,6 +313,16 @@ pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, Result<()>) {
         .expect("file_loader::run requires an input file (validated at startup)");
     let skip = config.skip_lines;
     let n_workers = config.threads;
+    if config.replicate_enabled() {
+        // A file ENDS; a replicate source does not, so there is no drain rule
+        // that would let the run finish. Refuse loudly rather than hang.
+        return (
+            true,
+            Err(anyhow::anyhow!(
+                "a replicate work class is not supported in file mode (queue mode only)"
+            )),
+        );
+    }
     let reject_path = config
         .reject_file
         .clone()
@@ -413,10 +426,12 @@ pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, Result<()>) {
                 shutdown_notify: shutdown_notify.clone(),
             }),
             redo: redo_side.clone(),
+            replicate: None,
             add_flags,
             redo_flags: redo_flags(config.with_info()),
             want_info,
             transform: config.transform.clone(),
+            handler: config.handler.clone(),
             info_sink: config.info_sink.clone(),
             redo_stats_interval: config.redo_stats_interval,
         };
@@ -519,6 +534,7 @@ pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, Result<()>) {
     let mut last_monitor = Instant::now();
     let mut prev_adds = 0usize;
     let mut prev_redos = 0usize;
+    let status_output = stats::StatusOutput::from_config(config);
     let mut stop_deadline: Option<Instant> = None;
     let mut input_done_set = false;
     while handles.iter().any(|h| !h.is_finished()) {
@@ -542,16 +558,22 @@ pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, Result<()>) {
             let dt = last_monitor.elapsed().as_secs_f64().max(0.001);
             let adds = ADDS_PROCESSED.load(Ordering::Relaxed);
             let redos = REDOS_PROCESSED.load(Ordering::Relaxed);
-            stats::emit_status_line(&stats::StatusLine {
-                redo_percent: config.redo_percent,
-                load_pref: n_workers - redo_pref,
-                redo_pref,
-                adds,
-                adds_rate: adds.saturating_sub(prev_adds) as f64 / dt,
-                redos,
-                redos_rate: redos.saturating_sub(prev_redos) as f64 / dt,
-                mq_depth: None, // no MQ in file mode
-            });
+            stats::report_status(
+                &status_output,
+                &stats::StatusLine {
+                    redo_percent: config.redo_percent,
+                    load_pref: n_workers - redo_pref,
+                    redo_pref,
+                    replicate_pref: 0,
+                    adds,
+                    adds_rate: adds.saturating_sub(prev_adds) as f64 / dt,
+                    redos,
+                    redos_rate: redos.saturating_sub(prev_redos) as f64 / dt,
+                    replicates: 0,
+                    replicates_rate: 0.0,
+                    mq_depth: None, // no MQ in file mode
+                },
+            );
             monitor_redo_in_flight(&redo_in_flight, config.long_record_secs, redo_pref);
             prev_adds = adds;
             prev_redos = redos;

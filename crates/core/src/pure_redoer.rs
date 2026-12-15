@@ -32,6 +32,16 @@ use crate::worker::{
 /// `main` must SKIP the native environment destroy (redoer FIX-3).
 pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, anyhow::Result<()>) {
     let n_workers = config.threads;
+    if config.replicate_enabled() {
+        // `validate_replicate` refuses this split up front; a hand-built
+        // Config must not silently drop its replicate class here.
+        return (
+            true,
+            Err(anyhow::anyhow!(
+                "a replicate work class cannot be combined with redo% = 100"
+            )),
+        );
+    }
     info!(
         "Pure redoer (redo% = 100): {n_workers} workers, no AMQP connection, \
          no tokio runtime"
@@ -59,10 +69,12 @@ pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, anyhow::Result<()>) {
                 redo_rx: redo_rx.clone(),
                 in_flight: in_flight.clone(),
             }),
+            replicate: None,
             add_flags: None,
             redo_flags: rflags,
             want_info: config.info,
             transform: Default::default(),
+            handler: Default::default(),
             info_sink: config.info_sink.clone(),
             redo_stats_interval: config.redo_stats_interval,
         };
@@ -125,6 +137,7 @@ pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, anyhow::Result<()>) {
     let mut stats_timer = FlushTimer::new(interval);
     let mut last_status_at = Instant::now();
     let mut prev_redos: usize = 0;
+    let status_output = stats::StatusOutput::from_config(config);
 
     while RUNNING.load(Ordering::Relaxed) {
         interruptible_sleep(tick);
@@ -158,16 +171,22 @@ pub fn run(config: &Config, env: Arc<SzEnv>) -> (bool, anyhow::Result<()>) {
         let now = Instant::now();
         let dt = now.duration_since(last_status_at).as_secs_f64().max(0.001);
         let redos = REDOS_PROCESSED.load(Ordering::Relaxed);
-        stats::emit_status_line(&stats::StatusLine {
-            redo_percent: 100,
-            load_pref: 0,
-            redo_pref: n_workers,
-            adds: 0,
-            adds_rate: 0.0,
-            redos,
-            redos_rate: (redos - prev_redos) as f64 / dt,
-            mq_depth: None, // no AMQP exists; field omitted (design §7)
-        });
+        stats::report_status(
+            &status_output,
+            &stats::StatusLine {
+                redo_percent: 100,
+                load_pref: 0,
+                redo_pref: n_workers,
+                replicate_pref: 0,
+                adds: 0,
+                adds_rate: 0.0,
+                redos,
+                redos_rate: (redos - prev_redos) as f64 / dt,
+                replicates: 0,
+                replicates_rate: 0.0,
+                mq_depth: None, // no AMQP exists; field omitted (design §7)
+            },
+        );
 
         monitor_redo_in_flight(&in_flight, config.long_record_secs, n_workers);
 

@@ -199,7 +199,7 @@ fn count_probe(record: &str) -> bool {
 
 /// Marks the process fatal from the fetcher and (mixed mode) hands the async
 /// side its durable fatal signal plus a wakeup.
-fn fetcher_fatal(
+pub(crate) fn fetcher_fatal(
     result_tx: Option<&mpsc::Sender<Outcome>>,
     shutdown_notify: Option<&Arc<Notify>>,
     msg: String,
@@ -382,22 +382,29 @@ pub fn fetcher_loop(
 /// idled every worker through the post-input redo drain. The bounded channel
 /// is still the gating valve; only the wake latency changes. RUNNING is still
 /// re-checked every nap.
-fn send_interruptible(tx: &SyncSender<RedoJob>, mut job: RedoJob) -> Result<(), ()> {
+fn send_interruptible(tx: &SyncSender<RedoJob>, job: RedoJob) -> Result<(), ()> {
+    send_or_return(tx, job).map_err(|_| ())
+}
+
+/// [`send_interruptible`] for any job type, handing the job BACK on failure
+/// (shutdown requested or channel disconnected) so the caller can still settle
+/// it. Shared with the replicate fetcher.
+pub(crate) fn send_or_return<T>(tx: &SyncSender<T>, mut job: T) -> Result<(), T> {
     let step = Duration::from_millis(1);
     loop {
         if !RUNNING.load(Ordering::Relaxed) {
-            return Err(());
+            return Err(job);
         }
         match tx.try_send(job) {
             Ok(()) => return Ok(()),
             Err(TrySendError::Full(returned)) => {
-                // Channel saturated: this is the deliberate redo-fetch gating
-                // valve while class B is busy. Wait briefly and retry,
-                // re-checking RUNNING on the next iteration.
+                // Channel saturated: this is the deliberate fetch gating
+                // valve while the preferring workers are busy. Wait briefly
+                // and retry, re-checking RUNNING on the next iteration.
                 job = returned;
                 thread::sleep(step);
             }
-            Err(TrySendError::Disconnected(_)) => return Err(()),
+            Err(TrySendError::Disconnected(returned)) => return Err(returned),
         }
     }
 }
