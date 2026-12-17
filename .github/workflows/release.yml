@@ -73,7 +73,7 @@ jobs:
     # Docker image), which ships /opt/senzing/er/lib for this arch. `--user root`
     # so apt / rustup can write.
     container:
-      image: senzing/senzingsdk-runtime:4.3.3
+      image: senzing/senzingsdk-runtime:4.4.4
       options: --user root
     env:
       TAG: ${{ needs.resolve.outputs.tag }}

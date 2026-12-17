@@ -4,6 +4,17 @@ Sections headed `0.5.0 — …` ship in tag `v0.5.0` (2026-10-16); sections head
 
 ## Unreleased
 
+* **Senzing runtime 4.3.3 -> 4.4.4.** Docker Hub no longer serves
+  `senzing/senzingsdk-runtime:4.3.3`, so every Docker and CI job failed at the
+  image pull. 4.4.4 is still Debian 13 (trixie), so the distroless base is
+  unchanged.
+
+* **Security: clear the cargo-deny advisories check.** `serde_json` 1.0.151 ->
+  1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.8 -> 2.5.9
+  (RUSTSEC-2026-0592), `libsqlite3-sys` 0.38 -> 0.40 (RUSTSEC-2026-0459, rabbit
+  dev-dependency), and `wasmtimer` 0.4.6 / `aws-smithy-http` 0.64.3, which drop
+  the unmaintained `pin-utils` (RUSTSEC-2026-0441).
+
 * **ActiveMQ: retry an unreachable broker at startup.** New `--reconnect-timeout`
   / `SENZING_ACTIVEMQ_RECONNECT_TIMEOUT` (default 300 s, `0` = forever): the
   startup connect retries transient errors every 5 s (30 s per attempt) instead

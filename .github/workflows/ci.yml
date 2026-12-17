@@ -24,7 +24,7 @@ jobs:
     name: fmt + clippy
     runs-on: ubuntu-latest
     container:
-      image: senzing/senzingsdk-runtime:4.3.3
+      image: senzing/senzingsdk-runtime:4.4.4
       options: --user root
     steps:
       - name: Checkout code
@@ -61,7 +61,7 @@ jobs:
     name: Build (release)
     runs-on: ubuntu-latest
     container:
-      image: senzing/senzingsdk-runtime:4.3.3
+      image: senzing/senzingsdk-runtime:4.4.4
       options: --user root
     steps:
       - name: Checkout code
@@ -99,7 +99,7 @@ jobs:
     name: Integration Tests
     runs-on: ubuntu-latest
     container:
-      image: senzing/senzingsdk-runtime:4.3.3
+      image: senzing/senzingsdk-runtime:4.4.4
       options: --user root
     services:
       # postgres + rabbitmq come from mirror.gcr.io (Google's cache of the Docker
