@@ -15,14 +15,14 @@ issue (see below).
 ## Image versions (and why they must match)
 
 - Builder base: `rust:1.88`.
-- Senzing runtime source: `senzing/senzingsdk-runtime:4.3.3` — **Debian 13
+- Senzing runtime source: `senzing/senzingsdk-runtime:4.4.4` — **Debian 13
   (trixie), glibc 2.41**.
 - Runtime base: `gcr.io/distroless/cc-debian13:nonroot` — **glibc 2.41**.
 
 ### The runtime base must be cc-debian13, NOT cc-debian12
 
 The plan specified `gcr.io/distroless/cc-debian12`. That is WRONG for the
-current Senzing runtime image: `senzing/senzingsdk-runtime:4.3.3` is built on
+current Senzing runtime image: `senzing/senzingsdk-runtime:4.4.4` is built on
 Debian 13 (trixie, glibc 2.41), but `cc-debian12` ships glibc 2.36. The
 trixie-built `libpq.so.5` requires `GLIBC_2.38`, so on cc-debian12 the engine
 fails at runtime:
@@ -38,14 +38,14 @@ Switching the runtime base to `gcr.io/distroless/cc-debian13:nonroot` (glibc
 `libcrypto.so.3`, `libgomp.so.1`) resolves it. Keep the distroless Debian
 generation aligned with the senzingsdk-runtime base on every version bump.
 
-### Version note (4.3.3 vs 4.4.0)
+### Version note (4.4.4)
 
-The plan referenced `senzing/senzingsdk-runtime:4.4.0`, and the locally
-installed SDK on the dev box is 4.4.0. However, **4.4.0 is not published to
-Docker Hub** — the newest published tag is `4.3.3` (verified via the Docker Hub
-tags API). The Dockerfile pins `4.3.3`. When 4.4.0 is published, bump
-`SENZING_RUNTIME_IMAGE` + the `COPY --from` refs, and re-check the runtime
-image's Debian generation against the distroless tag.
+The Dockerfile and CI pin `4.4.4`. `4.3.3` was removed from Docker Hub in
+December 2026, which broke every image pull. 4.4.4 is still Debian 13 (trixie),
+so the cc-debian13 runtime base holds. Checked via the image config's base
+layer (`debian.sh ... 'trixie'`). On the next bump, update
+`SENZING_RUNTIME_IMAGE`, the CI `container.image` entries, and re-check the
+runtime image's Debian generation against the distroless tag.
 
 ## Item (a): does distroless/cc ship libstdc++ and libgcc_s?
 
@@ -70,7 +70,7 @@ copying the whole `/opt/senzing/er/lib` directory captures them. No separate
 `senzingsdk-setup` step is required.
 
 ```bash
-cid=$(docker create --entrypoint /nonexistent senzing/senzingsdk-runtime:4.3.3)
+cid=$(docker create --entrypoint /nonexistent senzing/senzingsdk-runtime:4.4.4)
 docker export "$cid" | tar -t | grep -iE 'ECreator'
 docker rm "$cid"
 # -> opt/senzing/er/lib/libg2CreditCardECreator.so
