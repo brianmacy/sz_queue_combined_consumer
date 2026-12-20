@@ -627,8 +627,7 @@ Audit of the combined driver against the standalone drivers it subsumed
 
 ## 0.1.0 (unreleased)
 
-Initial scaffold implementing the combined load+redo design
-(`~/.claude/plans/dbperf_combined_consumer_design.md`):
+Initial scaffold implementing the combined load+redo design:
 
 * One process = one `Sz_init`; N `std::thread` engine workers (default 12),
   each with its own engine handle.

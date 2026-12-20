@@ -16,8 +16,7 @@
 //!   share as a capacity floor while the MQ is busy and drains redo with the
 //!   full pool once the MQ empties — with no explicit mode state machine.
 //!
-//! Design: `~/.claude/plans/dbperf_combined_consumer_design.md`. The AMQP layer
-//! is inherited from `sz_rabbit_consumer_rust` (tokio + lapin, single
+//! The AMQP layer is inherited from `sz_rabbit_consumer_rust` (tokio + lapin, single
 //! connection/channel, acks only on the async task); the redo side is inherited
 //! from `sz_simple_redoer_rust` (single serial fetcher thread feeding a small
 //! bounded channel). The Senzing SDK requires synchronous engine calls on OS

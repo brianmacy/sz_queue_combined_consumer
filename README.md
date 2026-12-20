@@ -15,8 +15,6 @@ not replaced (this repository ships only an Artemis publisher). The container
 is **distroless** (no interpreter, no shell) and glue-layer errors surface at
 compile time.
 
-Design document: `~/.claude/plans/dbperf_combined_consumer_design.md`.
-
 ## Workspace / backends
 
 This is a Cargo **workspace** so the shared engine-processing core is written
