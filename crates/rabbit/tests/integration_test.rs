@@ -372,7 +372,7 @@ fn driver_bin() -> &'static str {
 /// Send SIGTERM to a child pid (the driver's graceful-shutdown trigger).
 ///
 /// Uses the `kill(2)` syscall directly rather than shelling out to a `kill`
-/// binary. The `senzing/senzingsdk-runtime` CI container ships NO `kill`
+/// binary. The `debian:13-slim` CI container ships NO `kill`
 /// executable anywhere on PATH (util-linux provides none; no procps/busybox),
 /// so `Command::new("kill")` fails with ENOENT. The previous `let _ = ...`
 /// swallowed that error, so SIGTERM was silently never sent and every

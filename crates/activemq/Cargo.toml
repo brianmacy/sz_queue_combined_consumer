@@ -27,7 +27,7 @@ tracing.workspace = true
 [dev-dependencies]
 # tests/activemq_e2e.rs spawns the binary against a real Artemis broker and
 # drives queues with the same AMQP client. libc: signals via kill(2) (the
-# senzingsdk-runtime CI container has no `kill` executable on PATH).
+# debian:13-slim CI container has no `kill` executable on PATH).
 libc.workspace = true
 sz-rust-sdk.workspace = true
 fe2o3-amqp.workspace = true

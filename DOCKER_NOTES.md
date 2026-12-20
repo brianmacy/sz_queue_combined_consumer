@@ -15,14 +15,16 @@ issue (see below).
 ## Image versions (and why they must match)
 
 - Builder base: `rust:1.88`.
-- Senzing runtime source: `senzing/senzingsdk-runtime:4.4.4` — **Debian 13
-  (trixie), glibc 2.41**.
+- Senzing runtime source: the `szruntime` stage — `debian:13-slim` plus the
+  `senzingsdk-runtime` package (`SENZING_VERSION`, 4.5.0) from the Senzing apt
+  repository, the official runtime image's own recipe — **Debian 13 (trixie),
+  glibc 2.41**. No Senzing-published image is used.
 - Runtime base: `gcr.io/distroless/cc-debian13:nonroot` — **glibc 2.41**.
 
 ### The runtime base must be cc-debian13, NOT cc-debian12
 
 The plan specified `gcr.io/distroless/cc-debian12`. That is WRONG for the
-current Senzing runtime image: `senzing/senzingsdk-runtime:4.4.4` is built on
+Senzing runtime stage, which is built on
 Debian 13 (trixie, glibc 2.41), but `cc-debian12` ships glibc 2.36. The
 trixie-built `libpq.so.5` requires `GLIBC_2.38`, so on cc-debian12 the engine
 fails at runtime:
@@ -36,16 +38,18 @@ SENZ0087 ... FAILED TO LOAD LIBRARY[libpostgresqlplugin.so]:
 Switching the runtime base to `gcr.io/distroless/cc-debian13:nonroot` (glibc
 2.41, verified to also ship `libstdc++.so.6`, `libgcc_s.so.1`, `libssl.so.3`,
 `libcrypto.so.3`, `libgomp.so.1`) resolves it. Keep the distroless Debian
-generation aligned with the senzingsdk-runtime base on every version bump.
+generation aligned with the `szruntime` base (`SENZING_BASE_IMAGE`) on every bump.
 
-### Version note (4.4.4)
+### Version note (4.5.0)
 
-The Dockerfile and CI pin `4.4.4`. `4.3.3` was removed from Docker Hub in
-December 2026, which broke every image pull. 4.4.4 is still Debian 13 (trixie),
-so the cc-debian13 runtime base holds. Checked via the image config's base
-layer (`debian.sh ... 'trixie'`). On the next bump, update
-`SENZING_RUNTIME_IMAGE`, the CI `container.image` entries, and re-check the
-runtime image's Debian generation against the distroless tag.
+The Dockerfile pins `SENZING_VERSION=4.5.0-26320` and the CI / release jobs pin
+the same version in `.github/actions/install-senzing`. Earlier versions pulled
+`senzing/senzingsdk-runtime:<ver>` from Docker Hub; `4.3.3` was removed from
+Docker Hub in December 2026, which broke every pull. Senzing publishes those
+images for evaluation, so the runtime now comes from the Senzing apt repository
+on a Debian 13 base we pin ourselves. On the next bump, update `SENZING_VERSION`
+and the action's `version` default, and keep `SENZING_BASE_IMAGE` and the
+distroless tag on the same Debian generation.
 
 ## Item (a): does distroless/cc ship libstdc++ and libgcc_s?
 
@@ -65,19 +69,20 @@ copy closures intentionally omit these.
 
 ## Item (b): are the ECreator / feature-expression libs needed at runtime?
 
-**Yes the engine needs them — and they ship in the runtime image already**, so
+**Yes the engine needs them — and they ship in the `senzingsdk-runtime` package**, so
 copying the whole `/opt/senzing/er/lib` directory captures them. No separate
 `senzingsdk-setup` step is required.
 
 ```bash
-cid=$(docker create --entrypoint /nonexistent senzing/senzingsdk-runtime:4.4.4)
+docker build --target szruntime --build-arg SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA -t szruntime .
+cid=$(docker create --entrypoint /nonexistent szruntime)
 docker export "$cid" | tar -t | grep -iE 'ECreator'
 docker rm "$cid"
 # -> opt/senzing/er/lib/libg2CreditCardECreator.so
 #    opt/senzing/er/lib/libg2PlacekeyECreator.so
 ```
 
-`/opt/senzing/er/lib` in the runtime image also contains ~50 `libg2*`
+`/opt/senzing/er/lib` in the runtime stage also contains ~50 `libg2*`
 comparator/hasher/parser plugins that the resolution (and therefore consume)
 path loads. The Dockerfile copies the **entire** directory rather than
 enumerating files, which is robust against version drift and guarantees the
@@ -182,8 +187,8 @@ postgres / mssql / both variants for RabbitMQ and SQS, and only the default
 ## SQL Server (MSSQL) — partially verified, BLOCKED locally
 
 `libmssqlplugin.so` reaches SQL Server through the unixODBC stack and the
-dlopen'd Microsoft ODBC driver `libmsodbcsql-18*.so`. These are NOT in the
-senzingsdk-runtime base, so the `WITH_MSSQL=1` path installs `msodbcsql18` +
+dlopen'd Microsoft ODBC driver `libmsodbcsql-18*.so`. These are NOT installed
+with senzingsdk-runtime, so the `WITH_MSSQL=1` path installs `msodbcsql18` +
 `unixodbc` from the Microsoft apt repo in the `backend-libs` stage, then stages
 `libodbc.so.2`, `libodbcinst.so.2`, `libltdl.so.7`, the driver `.so`, the
 krb5/GSSAPI/LDAP closure (same family as PG) into er/lib, copies the driver tree
@@ -213,11 +218,13 @@ Debian 13 path if/when Microsoft publishes one.
 
 ## Regenerating the manifest on version bumps
 
-The PG closure can be regenerated with this `ldd` walk inside the runtime image,
+The PG closure can be regenerated with this `ldd` walk inside the `szruntime`
+stage (build it with `docker build --target szruntime --build-arg
+SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA -t szruntime .`),
 then diffed against the distroless-provided set:
 
 ```bash
-docker run --rm --entrypoint bash senzing/senzingsdk-runtime:<ver> -c '
+docker run --rm --entrypoint bash szruntime -c '
   declare -A seen; queue=(/usr/lib/x86_64-linux-gnu/libpq.so.5 /opt/senzing/er/lib/libpostgresqlplugin.so)
   while [ ${#queue[@]} -gt 0 ]; do cur=${queue[0]}; queue=("${queue[@]:1}");
     [ -n "${seen[$cur]}" ] && continue; seen[$cur]=1;

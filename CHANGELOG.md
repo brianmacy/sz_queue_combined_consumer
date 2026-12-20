@@ -4,6 +4,15 @@ Sections headed `0.5.0 — …` ship in tag `v0.5.0` (2026-10-16); sections head
 
 ## Unreleased
 
+* **No Senzing-published container images.** The Dockerfile, CI and release
+  builds no longer use `senzing/senzingsdk-runtime`, which Senzing publishes for
+  evaluation and patches on its own schedule. The Dockerfile's `szruntime` stage
+  installs `senzingsdk-runtime` (`SENZING_VERSION`, now 4.5.0) from the Senzing
+  apt repository onto a pinned `debian:13-slim`, the official image's own
+  recipe; CI and release jobs run in the same Debian container and install the
+  packages with `.github/actions/install-senzing`. `docker build` needs
+  `--build-arg SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA`.
+
 * **Senzing runtime 4.3.3 -> 4.4.4.** Docker Hub no longer serves
   `senzing/senzingsdk-runtime:4.3.3`, so every Docker and CI job failed at the
   image pull. 4.4.4 is still Debian 13 (trixie), so the distroless base is
