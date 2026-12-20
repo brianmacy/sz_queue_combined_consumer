@@ -2,9 +2,19 @@
 #
 # Distroless multi-stage build for the combined Rust Senzing load+redo driver.
 #
-#   docker build -t brian/sz_rabbit_combined_consumer .                     # both backends
-#   docker build --build-arg WITH_MSSQL=0   -t ...:pg    .              # PostgreSQL only
-#   docker build --build-arg WITH_POSTGRES=0 -t ...:mssql .             # SQL Server only
+#   docker build --build-arg SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA \
+#     -t brian/sz_rabbit_combined_consumer .                                # both backends
+#   docker build --build-arg SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA \
+#     --build-arg WITH_MSSQL=0   -t ...:pg    .                             # PostgreSQL only
+#   docker build --build-arg SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA \
+#     --build-arg WITH_POSTGRES=0 -t ...:mssql .                            # SQL Server only
+#
+# The Senzing runtime is installed from the Senzing apt repository onto a plain
+# Debian 13 base (stage szruntime), the way the official senzing/senzingsdk-runtime
+# image is built; no Senzing-published image is used. Installing it means
+# accepting the Senzing End User License Agreement
+# (https://senzing.com/end-user-license-agreement/), so the build stops unless
+# SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA.
 #
 # Backend selection is build-time. At least one backend must be enabled; the
 # build errors out if both are disabled. See DOCKER_NOTES.md for the measured
@@ -16,7 +26,11 @@
 # identical between the two repos; only the builder's source layout, the app
 # binary name in the final COPY, and the ENTRYPOINT differ.
 
-ARG SENZING_RUNTIME_IMAGE=senzing/senzingsdk-runtime:4.4.4
+# Plain Debian 13 (trixie) base for the Senzing runtime stage. Point it at your own
+# patched Debian 13 base for production.
+ARG SENZING_BASE_IMAGE=mirror.gcr.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# senzingsdk-runtime package version; empty installs the newest release.
+ARG SENZING_VERSION=4.5.0-26320
 # Docker Official Images via mirror.gcr.io (Google's cache of Docker Hub) to avoid Docker Hub's
 # anonymous pull limit; public.ecr.aws returned 429 to unauthenticated pulls.
 ARG RUST_IMAGE=mirror.gcr.io/library/rust:1.94.1
@@ -27,15 +41,31 @@ ARG WITH_POSTGRES=1
 ARG WITH_MSSQL=1
 
 # ---------------------------------------------------------------------------
-# Stage 0: szruntime — alias the (version-parameterized) Senzing runtime image
-# ONCE, so every COPY --from below pulls the SAME version. Override
-# SENZING_RUNTIME_IMAGE (e.g. --build-arg SENZING_RUNTIME_IMAGE=senzing/
-# senzingsdk-runtime:4.2.4) to rebuild the whole image against another engine
-# version. 4.2.4 / 4.3.3 / 4.4.x runtimes are all Debian 13 (trixie, glibc
-# 2.41), so the cc-debian13 runtime base + debian/13 MS ODBC repo below hold
-# across versions. (Previously each COPY hardcoded :4.3.2.)
+# Stage 0: szruntime — Debian 13 + the senzingsdk-runtime package from the
+# Senzing apt repository (the official runtime image's own recipe). Every COPY
+# --from below pulls from this ONE stage, so the whole image uses the same
+# engine version. Override SENZING_VERSION (e.g. --build-arg
+# SENZING_VERSION=4.4.4-<build>) to rebuild against another engine version. The
+# runtime is Debian 13 (trixie, glibc 2.41), so the cc-debian13 runtime base +
+# debian/13 MS ODBC repo below hold.
 # ---------------------------------------------------------------------------
-FROM ${SENZING_RUNTIME_IMAGE} AS szruntime
+FROM ${SENZING_BASE_IMAGE} AS szruntime
+ARG SENZING_VERSION
+ARG SENZING_ACCEPT_EULA
+ARG SENZING_APT_REPOSITORY_NAME=senzingrepo_2.0.1-1_all.deb
+ARG SENZING_APT_REPOSITORY_URL=https://senzing-production-apt.s3.amazonaws.com
+RUN if [ "${SENZING_ACCEPT_EULA}" != "I_ACCEPT_THE_SENZING_EULA" ]; then \
+        echo "ERROR: pass --build-arg SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA to accept the Senzing EULA" >&2; exit 1; fi \
+ && apt-get update \
+ && apt-get -y install --no-install-recommends ca-certificates wget \
+ && wget -qO "/tmp/${SENZING_APT_REPOSITORY_NAME}" "${SENZING_APT_REPOSITORY_URL}/${SENZING_APT_REPOSITORY_NAME}" \
+ && apt-get -y install --no-install-recommends "/tmp/${SENZING_APT_REPOSITORY_NAME}" \
+ && rm -f "/tmp/${SENZING_APT_REPOSITORY_NAME}" \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends \
+      libpq5 "senzingsdk-runtime${SENZING_VERSION:+=${SENZING_VERSION}}" \
+ && apt-get -y clean \
+ && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
 # Stage 1: builder — compile the Rust binary against libSz.
@@ -75,7 +105,7 @@ RUN cargo build --release -p "${BIN}"
 # in Dockerfiles, so the selection happens here in shell and the runtime stage
 # copies the whole staging tree unconditionally.
 # ---------------------------------------------------------------------------
-FROM ${SENZING_RUNTIME_IMAGE} AS backend-libs
+FROM szruntime AS backend-libs
 ARG WITH_POSTGRES=1
 ARG WITH_MSSQL=1
 USER root
@@ -114,8 +144,8 @@ RUN set -eu; \
     fi; \
     if [ "$WITH_MSSQL" = 1 ]; then \
         # SQL Server: libmssqlplugin.so reaches SQL Server through the unixODBC
-        # stack and the dlopen'd Microsoft ODBC driver. These are NOT present in
-        # the senzingsdk-runtime base, so install them from the Microsoft repo
+        # stack and the dlopen'd Microsoft ODBC driver. These are NOT installed
+        # with senzingsdk-runtime, so install them from the Microsoft repo
         # (Debian 13 config path).
         apt-get update; \
         apt-get -y install --no-install-recommends ca-certificates curl gnupg apt-transport-https; \
@@ -149,15 +179,14 @@ RUN set -eu; \
 # ---------------------------------------------------------------------------
 # Stage 3: runtime — distroless. No interpreter, no apt, no shell.
 # ---------------------------------------------------------------------------
-# Runtime base MUST match the glibc of senzingsdk-runtime. As of 4.4.4 that base
-# is Debian 13 (trixie, glibc 2.41), so cc-debian13 is required — cc-debian12
+# Runtime base MUST match the glibc of the szruntime stage, which is Debian 13 (trixie, glibc 2.41), so cc-debian13 is required — cc-debian12
 # (glibc 2.36) fails at runtime with "GLIBC_2.38 not found" when the trixie-built
 # libpq is loaded. Verified empirically.
 
 # ---------------------------------------------------------------------------
 # unixODBC driver-manager from Debian BOOKWORM (debian:12) — apples-to-apples
-# with the Python consumer images (built on the debian:12 senzingsdk-runtime).
-# WHY: the senzingsdk-runtime base moved to trixie, whose unixODBC 2.3.12
+# with the Python consumer images (historically built on a Debian 12 runtime).
+# WHY: the Senzing runtime base is trixie, whose unixODBC 2.3.12
 # validates EVERY ODBC handle by walking a global list under a global mutex (no
 # effective --enable-fastvalidate). With 96 engine threads/process that serializes
 # all SQL to ~1 in-flight call — measured: 36% of cycles in libodbc's locked
@@ -181,7 +210,7 @@ FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 # parser plugins + the *ECreator feature-expression libs + db plugins +
 # szvec/szzstd), plus resources and the build-version manifest. Copying the
 # entire lib directory guarantees the engine's full plugin set is present; the
-# ECreator libs (libg2*ECreator.so) ship in the runtime image and are required
+# ECreator libs (libg2*ECreator.so) ship in senzingsdk-runtime and are required
 # by the engine (their absence raises SENZ0087).
 COPY --from=szruntime /opt/senzing/er/lib       /opt/senzing/er/lib
 COPY --from=szruntime /opt/senzing/er/resources /opt/senzing/er/resources

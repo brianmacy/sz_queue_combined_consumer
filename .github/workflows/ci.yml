@@ -9,26 +9,31 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # build.rs links dylib=Sz from here; provided by the Senzing runtime container.
+  # build.rs links dylib=Sz from here; installed by .github/actions/install-senzing.
   SENZING_LIB_PATH: /opt/senzing/er/lib
   LD_LIBRARY_PATH: /opt/senzing/er/lib
 
 jobs:
   # fmt + clippy do not link a final binary, but the build graph references the
-  # native Senzing library, so every Rust job runs inside the pinned Senzing
-  # runtime image (which ships /opt/senzing/er/lib). The image is pinned (NOT
-  # :latest) for reproducibility, and `--user root` is required because rustup /
-  # cargo install cannot write to the toolchain dirs as the image's default
-  # non-root user.
+  # native Senzing library, so every Rust job runs in a pinned Debian 13 container
+  # and installs senzingsdk-runtime (/opt/senzing/er/lib) from the Senzing apt
+  # repository with .github/actions/install-senzing. No Senzing-published
+  # container image is used.
   lint:
     name: fmt + clippy
     runs-on: ubuntu-latest
     container:
-      image: senzing/senzingsdk-runtime:4.4.4
-      options: --user root
+      image: mirror.gcr.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Senzing SDK
+        uses: ./.github/actions/install-senzing
+        with:
+          packages: senzingsdk-runtime
+          # CI accepts the Senzing EULA to install the packages non-interactively.
+          accept-eula: I_ACCEPT_THE_SENZING_EULA
 
       - name: Install build prerequisites
         run: |
@@ -61,11 +66,17 @@ jobs:
     name: Build (release)
     runs-on: ubuntu-latest
     container:
-      image: senzing/senzingsdk-runtime:4.4.4
-      options: --user root
+      image: mirror.gcr.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Senzing SDK
+        uses: ./.github/actions/install-senzing
+        with:
+          packages: senzingsdk-runtime
+          # CI accepts the Senzing EULA to install the packages non-interactively.
+          accept-eula: I_ACCEPT_THE_SENZING_EULA
 
       - name: Install build prerequisites
         run: |
@@ -99,8 +110,7 @@ jobs:
     name: Integration Tests
     runs-on: ubuntu-latest
     container:
-      image: senzing/senzingsdk-runtime:4.4.4
-      options: --user root
+      image: mirror.gcr.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
     services:
       # postgres + rabbitmq come from mirror.gcr.io (Google's cache of the Docker
       # Official Images) to avoid Docker Hub's anonymous pull limit on shared runners;
@@ -191,7 +201,7 @@ jobs:
       SENZING_ACTIVEMQ_URL: amqp://artemis:artemis@activemq:5672
       IT_ARTEMIS_JOLOKIA_URL: http://artemis:artemis@activemq:8161/console/jolokia
     steps:
-      # The senzingsdk-runtime image ships without git, so actions/checkout falls
+      # debian:13-slim ships without git, so actions/checkout falls
       # back to the GitHub REST tarball download, which cannot fetch submodules
       # ("Input 'submodules' not supported when falling back to download using the
       # GitHub REST API"). Install git FIRST so checkout does a real clone and the
@@ -213,14 +223,20 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config libssl-dev
 
-      - name: Install Senzing init tooling
-        # senzingsdk-setup ships the schema DDL under /opt/senzing/er/resources/schema.
-        # senzingsdk-tools ships the Python SDK (senzing_core) used to register the
-        # default ER configuration. psql + psycopg2 provide DB access.
+      # senzingsdk-setup ships the schema DDL under /opt/senzing/er/resources/schema.
+      # senzingsdk-tools ships the Python SDK (senzing_core) used to register the
+      # default ER configuration.
+      - name: Install Senzing SDK
+        uses: ./.github/actions/install-senzing
+        with:
+          packages: senzingsdk-runtime senzingsdk-setup senzingsdk-tools
+          # CI accepts the Senzing EULA to install the packages non-interactively.
+          accept-eula: I_ACCEPT_THE_SENZING_EULA
+
+      - name: Install database tooling
+        # psql + psycopg2 provide DB access.
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            senzingsdk-setup senzingsdk-tools \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             postgresql-client python3 python3-psycopg2
 
       - name: Initialize Senzing repository (schema DDL + default config + data sources)
@@ -360,6 +376,7 @@ jobs:
 
       - name: Build image
         run: |
-          BUILD_ARGS=(--build-arg "BIN=${{ matrix.bin }}")
+          # CI accepts the Senzing EULA so the image build can install the runtime.
+          BUILD_ARGS=(--build-arg "BIN=${{ matrix.bin }}" --build-arg SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA)
           for kv in ${{ matrix.args }}; do BUILD_ARGS+=(--build-arg "$kv"); done
           docker build "${BUILD_ARGS[@]}" -t "${{ matrix.bin }}:${{ matrix.backend }}" .

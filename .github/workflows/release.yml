@@ -66,15 +66,14 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
-          # Native arm64 runner; senzingsdk-runtime is published for linux/arm64.
+          # Native arm64 runner; senzingsdk-runtime is packaged for linux/arm64.
           - arch: aarch64
             runner: ubuntu-24.04-arm
-    # Build inside the pinned Senzing runtime (same image + glibc as CI and the
-    # Docker image), which ships /opt/senzing/er/lib for this arch. `--user root`
-    # so apt / rustup can write.
+    # Build in the same pinned Debian 13 container (and glibc) as CI and the
+    # Docker image, with senzingsdk-runtime (/opt/senzing/er/lib for this arch)
+    # installed from the Senzing apt repository.
     container:
-      image: senzing/senzingsdk-runtime:4.4.4
-      options: --user root
+      image: mirror.gcr.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
     steps:
@@ -82,6 +81,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ needs.resolve.outputs.tag }}
+
+      - name: Install Senzing SDK
+        uses: ./.github/actions/install-senzing
+        with:
+          packages: senzingsdk-runtime
+          # CI accepts the Senzing EULA to install the packages non-interactively.
+          accept-eula: I_ACCEPT_THE_SENZING_EULA
 
       - name: Install build prerequisites
         # No libssl-dev: the dependency tree has no openssl-sys / native-tls.
@@ -126,7 +132,7 @@ jobs:
             if [ -n "$bad" ]; then echo "::error::$b has unexpected NEEDED: $bad"; exit 1; fi
           done
 
-      - name: Smoke test (--version inside the Senzing runtime matches the tag)
+      - name: Smoke test (--version with the Senzing runtime matches the tag)
         run: |
           set -eu
           for b in $BINS; do

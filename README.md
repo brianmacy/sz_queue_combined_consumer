@@ -597,8 +597,9 @@ compare/scoring buffers with `MADV_DONTNEED` on release, tracked in
 ## Download / release binaries
 
 Each [GitHub Release](https://github.com/brianmacy/sz_queue_combined_consumer/releases) carries prebuilt Linux binaries, built by
-[`.github/workflows/release.yml`](.github/workflows/release.yml) inside the
-`senzing/senzingsdk-runtime:4.3.3` image for that arch:
+[`.github/workflows/release.yml`](.github/workflows/release.yml) in a Debian 13
+container for that arch, with `senzingsdk-runtime` installed from the Senzing
+apt repository:
 
 | Asset | Contents |
 |---|---|
@@ -626,8 +627,8 @@ You need:
   dependencies for your database (libpq or the MS ODBC driver) are needed as
   for any Senzing application; the Senzing packages pull them in.
 - **glibc >= the build image's** (Debian 13, glibc 2.41) — i.e. the same distro
-  baseline as the Senzing 4.3.x runtime packages. Running inside
-  `senzing/senzingsdk-runtime` always works.
+  baseline as the Senzing 4.x runtime packages. Debian 13 with
+  `senzingsdk-runtime` installed from the Senzing apt repository always works.
 
 The INFO file sink (`crates/info-sink-file`) is not in the archive yet;
 build it with `cargo build --release -p sz-info-sink-file`. The
@@ -649,10 +650,13 @@ cargo build --release -p sz_activemq_publisher          # Artemis publisher (no 
 cargo test  --workspace --lib --bins                    # unit tests (no infra)
 
 # Docker: BIN selects the backend binary; WITH_POSTGRES/WITH_MSSQL the DB closure.
-docker build --build-arg BIN=sz_rabbit_combined_consumer -t brian/sz_rabbit_combined_consumer .        # both DB backends
-docker build --build-arg BIN=sz_sqs_combined_consumer    -t brian/sz_sqs_combined_consumer .
-docker build --build-arg BIN=sz_activemq_combined_consumer -t brian/sz_activemq_combined_consumer .
-docker build --build-arg BIN=sz_rabbit_combined_consumer --build-arg WITH_MSSQL=0 -t brian/sz_rabbit_combined_consumer:pg .
+# The image installs senzingsdk-runtime (SENZING_VERSION) from the Senzing apt
+# repository onto Debian 13, so the build needs the Senzing EULA accepted.
+export EULA=SENZING_ACCEPT_EULA=I_ACCEPT_THE_SENZING_EULA
+docker build --build-arg $EULA --build-arg BIN=sz_rabbit_combined_consumer -t brian/sz_rabbit_combined_consumer .        # both DB backends
+docker build --build-arg $EULA --build-arg BIN=sz_sqs_combined_consumer    -t brian/sz_sqs_combined_consumer .
+docker build --build-arg $EULA --build-arg BIN=sz_activemq_combined_consumer -t brian/sz_activemq_combined_consumer .
+docker build --build-arg $EULA --build-arg BIN=sz_rabbit_combined_consumer --build-arg WITH_MSSQL=0 -t brian/sz_rabbit_combined_consumer:pg .
 # The image is a Senzing-runtime image for ONE driver bin; sz_activemq_publisher
 # is not imaged (it needs no Senzing) — ship the release binary instead.
 ```
